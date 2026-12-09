@@ -2,6 +2,18 @@
 
 All notable changes to SOW are recorded here.
 
+## 0.9.1 - 2026-12-09
+
+- Build SOW and its patched RPM parser with Go 1.27.5.
+- Update the S3 client to AWS SDK for Go v2 v1.49.1, S3 v1.117.2, and
+  Smithy v1.29.0. Update the SQLite driver to `modernc.org/sqlite` v1.64.0
+  and `golang.org/x/crypto` to v0.60.0.
+- Build release packages with GoReleaser v2.20.5 and test S3-compatible
+  publication against the December 7 Silo release.
+
+**Upgrading from 0.9.0.** Install the new binary or package. Existing
+workspaces already use database schema v13 and need no migration.
+
 ## 0.9.0 - 2026-11-27
 
 - Make flat `sow create` and `sow prune` fault-tolerant by default and add

@@ -17,12 +17,12 @@ import (
 	"time"
 )
 
-// This digest pins PGSTY Silo RELEASE.2026-09-16T00-00-00Z for linux/amd64 and
+// This digest pins PGSTY Silo RELEASE.2026-12-07T07-00-00Z for linux/amd64 and
 // linux/arm64, so the integration gate is a repeatable protocol fixture rather
 // than an implicit dependency on a floating container tag. Silo is the
 // MinIO-compatible object store maintained by PGSTY; it keeps the MINIO_*
 // variables and /minio/* routes used below.
-const siloCompatibilityImage = "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329"
+const siloCompatibilityImage = "pgsty/silo@sha256:03a0c8c46c8d171499b7a7765aaea4e868b1efa6c2706b792f863ceffcf3a293"
 
 func TestSiloS3Compatibility(t *testing.T) {
 	if os.Getenv("SOW_SILO_TEST") != "1" {

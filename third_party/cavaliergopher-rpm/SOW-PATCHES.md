@@ -4,7 +4,7 @@ This directory is a source snapshot of
 `github.com/cavaliergopher/rpm@v1.3.0`, retained under its original
 [BSD-3-Clause license](LICENSE).
 
-The local module uses SOW's Go 1.27.4 build baseline.
+The local module uses SOW's Go 1.27.5 build baseline.
 
 Upstream module checksum:
 `h1:UHX46sasX8MesUXXQ+UbkFLUX4eUWTlEcX8jcnRBIgI=`. The tag, checksum and this

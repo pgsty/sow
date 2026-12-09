@@ -94,7 +94,7 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Pull pinned Silo fixture
-        run: docker pull pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329
+        run: docker pull pgsty/silo@sha256:03a0c8c46c8d171499b7a7765aaea4e868b1efa6c2706b792f863ceffcf3a293
 
       - name: Run R2 transport and managed publication integration tests
         env:

@@ -2,7 +2,7 @@
 
 [![Website: sow.pgsty.com](https://img.shields.io/badge/Website-sow.pgsty.com-slategray?style=flat&logo=cilium&logoColor=white)](https://sow.pgsty.com)
 [![Docs](https://img.shields.io/badge/Docs-sow.pgsty.com%2Fdocs-slategray?style=flat)](https://sow.pgsty.com/docs/)
-[![Version: 0.9.0](https://img.shields.io/badge/version-0.9.0-slategray?style=flat&logo=github&logoColor=white)](https://github.com/pgsty/sow/tree/v0.9.0)
+[![Version: 0.9.1](https://img.shields.io/badge/version-0.9.1-slategray?style=flat&logo=github&logoColor=white)](https://github.com/pgsty/sow/tree/v0.9.1)
 [![CI](https://img.shields.io/github/actions/workflow/status/pgsty/sow/ci.yml?style=flat&branch=main&label=CI&logo=githubactions&logoColor=white)](https://github.com/pgsty/sow/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/github/go-mod/go-version/pgsty/sow?style=flat&logo=go&logoColor=white&color=slategray)](go.mod)
 [![License: Apache-2.0](https://img.shields.io/github/license/pgsty/sow?logo=opensourceinitiative&logoColor=green&color=slategray)](LICENSE)
@@ -14,7 +14,7 @@ publication when you need more control.
 
 > "**S**oftware **O**bject **W**arehouse": store once, serve everywhere, ship only what changed.
 
-[Website](https://sow.pgsty.com) | [Docs](https://sow.pgsty.com/docs/) | [Get Started](https://sow.pgsty.com/docs/start/) | [Download](https://sow.pgsty.com/download/) | [Release Notes](https://sow.pgsty.com/blog/release/) | [Discuss](https://github.com/orgs/pgsty/discussions) | [Pigsty](https://pigsty.io) | [中文](https://sow.pgsty.com/zh/)
+[Website](https://sow.pgsty.com) | [Docs](https://sow.pgsty.com/docs/) | [Get Started](https://sow.pgsty.com/docs/start/) | [Download](https://sow.pgsty.com/download/) | [Release Notes](https://sow.pgsty.com/release/) | [Discuss](https://github.com/orgs/pgsty/discussions) | [Pigsty](https://pigsty.io) | [中文](https://sow.pgsty.com/zh/)
 
 <a href="https://sow.pgsty.com/"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://sow.pgsty.com/img/sow-architecture-dark.svg">
@@ -197,13 +197,13 @@ workspace. As the workspace owner, exclusively create the empty lock with mode
 `0600`, then run `sow init` before restarting jobs.
 
 Upgrading a workspace created by SOW v0.3 or v0.4? Stop writers, back up the workspace,
-and run `sow repo migrate REPOSITORY --workdir DIR` once per Repository. Versions 0.5.0 through 0.9.0 use
+and run `sow repo migrate REPOSITORY --workdir DIR` once per Repository. Versions 0.5.0 through 0.9.1 use
 schema v13 to index pool-path ownership without scanning unrelated publication history;
 configuration and public layout stay unchanged. Then run `sow build` and `sow check`:
 the updated RPM authentication and APT metadata contracts require one rebuild of affected
 Dists. Later unchanged RPMs reuse matching Built evidence instead of repeated payload
 verification. Do not reopen the migrated database with an older binary.
-Upgrading from v0.5.0 through v0.8.0 to v0.9.0 requires no schema migration or public-layout change.
+Upgrading from v0.5.0 through v0.9.0 to v0.9.1 requires no schema migration or public-layout change.
 The current version can resume an interrupted v0.7.1 local GC plan containing
 an empty `manifest` array. Binary `.deb` packages
 using `control.tar.lzma` are no longer supported since v0.8.0; repack them with `.tar`, `.gz`,
@@ -221,7 +221,7 @@ and RPM leaf export are specified in [Commands](https://sow.pgsty.com/docs/comma
 
 ## Build
 
-Building from source requires Go 1.27.4 or newer; repository signing additionally requires
+Building from source requires Go 1.27.5 or newer. Repository signing also requires
 a usable GPG installation and key.
 
 ```bash

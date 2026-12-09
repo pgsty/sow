@@ -1154,7 +1154,7 @@ func TestSiloManagedR2DeleteRepublishAndNoop(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 
-	const siloImage = "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329"
+	const siloImage = "pgsty/silo@sha256:03a0c8c46c8d171499b7a7765aaea4e868b1efa6c2706b792f863ceffcf3a293"
 	container := fmt.Sprintf("sow-managed-silo-%d", time.Now().UnixNano())
 	cmd := exec.CommandContext(ctx, docker,
 		"run", "-d", "--rm", "--name", container,
