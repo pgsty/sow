@@ -3,6 +3,7 @@ package aptrepo
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"os"
@@ -402,6 +403,24 @@ func TestUnverifiedCoordinateProbeUsesBoundedControlReads(t *testing.T) {
 	}
 	if reader.read <= 0 || reader.read >= 64<<10 {
 		t.Fatalf("metadata probe read %d bytes of a %d byte package", reader.read, len(data))
+	}
+	if _, err := hint.WithVerifiedDigest(""); err == nil {
+		t.Fatal("accepted an empty digest")
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(data))
+	before := reader.read
+	pkg, err := hint.WithVerifiedDigest(digest)
+	if err != nil || pkg.SHA256 != digest || pkg.Name != hint.Name || reader.read != before {
+		t.Fatalf("probe projection read=%d package=%+v err=%v", reader.read-before, pkg, err)
+	}
+	known, err := InspectPackageReaderKnown(context.Background(), reader, "main", "renamed.deb", digest, int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, gotErr := MarshalPackageFacts(pkg)
+	want, wantErr := MarshalPackageFacts(known)
+	if gotErr != nil || wantErr != nil || !bytes.Equal(got, want) {
+		t.Fatalf("probe facts differ from verified control: %v, %v", gotErr, wantErr)
 	}
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pgsty/sow/internal/aptrepo"
 	"github.com/pgsty/sow/internal/v2/config"
 	"github.com/pgsty/sow/internal/v2/state"
 	"github.com/pgsty/sow/internal/workmetrics"
@@ -355,24 +356,14 @@ func Add(ctx context.Context, opts AddOptions) (result AddResult, resultErr erro
 				byCoordinate[coordinateKey] = batchCoordinate{inputSHA: inputSHA, payload: object.PayloadSHA256, object: object}
 			case errors.Is(lookupErr, state.ErrNotFound):
 				if object.Format == "rpm" {
-					unsignedSHA := object.SHA256
-					object, err = rpmPolicy.prepare(ctx, snapshot, input.Base, object)
+					prepared, err := rpmPolicy.prepare(ctx, snapshot, input.Base, inspection)
 					if err != nil {
 						item.Error = err.Error()
 						result.Failed++
 						result.Items = append(result.Items, item)
 						continue
 					}
-					if object.SHA256 != unsignedSHA {
-						parsed, refreshedSchema, refreshedFacts, refreshErr := inspectSnapshotWithFacts(ctx, snapshot, input.Base, object.SHA256, object.PayloadSHA256)
-						if refreshErr != nil || !sameManagedPackageFacts(object, parsed) {
-							item.Error = errors.Join(errors.New("managed: signed RPM facts differ from prepared object"), refreshErr).Error()
-							result.Failed++
-							result.Items = append(result.Items, item)
-							continue
-						}
-						factSchema, factBlob = refreshedSchema, refreshedFacts
-					}
+					object, factSchema, factBlob = prepared.Object, prepared.FactSchema, prepared.Facts
 				}
 				if err := errors.Join(pathOwners.Check(object), sourceDirectories.check(object)); err != nil {
 					item.Error = err.Error()
@@ -431,7 +422,7 @@ func Add(ctx context.Context, opts AddOptions) (result AddResult, resultErr erro
 		candidates := append(append([]state.PackageObject(nil), existing...), accepted...)
 		policyResult, err := ApplyPolicy(candidates, effectiveDists[distName])
 		if err != nil {
-			return result, err
+			return result, fmt.Errorf("dist %q: %w", distName, err)
 		}
 		keptByDist[distName] = make(map[string]struct{}, len(policyResult.Kept))
 		for _, object := range policyResult.Kept {
@@ -507,7 +498,7 @@ func Add(ctx context.Context, opts AddOptions) (result AddResult, resultErr erro
 
 	referencedNew := []state.PackageObject{}
 	for digest, object := range newObjects {
-		if desiredContains(desired, digest) {
+		if keptByAnyDist(keptByDist, digest) {
 			referencedNew = append(referencedNew, object)
 		} else {
 			_ = removeOwnedRegularPath(ws.Root, newObjectStage[digest], -1)
@@ -926,12 +917,10 @@ func mapsKeysSet(values map[string]struct{}) []string {
 	return keys
 }
 
-func desiredContains(desired map[string][]string, digest string) bool {
-	for _, packages := range desired {
-		for _, candidate := range packages {
-			if candidate == digest {
-				return true
-			}
+func keptByAnyDist(kept map[string]map[string]struct{}, digest string) bool {
+	for _, digests := range kept {
+		if _, ok := digests[digest]; ok {
+			return true
 		}
 	}
 	return false
@@ -1460,6 +1449,11 @@ func recoverMutationOperation(ctx context.Context, root, repoName string, store 
 		return err
 	}
 	_, err = buildAppliedMutation(ctx, root, repoName, cfg, payload.BuildDists, operation.ID, store, jobs, nil, preflight)
+	// Older versions committed equivalent DEB versions before rendering.
+	// Preserve Desired and let rm correct it while no build plan is frozen.
+	if manifest.Build == nil && errors.Is(err, aptrepo.ErrDuplicatePackageIdentity) {
+		return finishUnbuiltMutation(ctx, root, repoName, store, operation, manifest, "equivalent DEB versions in Desired; remove one version before rebuilding")
+	}
 	return err
 }
 

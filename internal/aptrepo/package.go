@@ -148,6 +148,18 @@ type PackageReader interface {
 // In particular it must never be persisted as authenticated package facts.
 type UnverifiedPackageCoordinate struct {
 	Name, Source, Version, Architecture string
+	control                             *Package
+}
+
+// WithVerifiedDigest reuses the decoded control archive. The caller must
+// verify the full digest and stable file identity across the probe and copy.
+func (hint UnverifiedPackageCoordinate) WithVerifiedDigest(digest string) (Package, error) {
+	if hint.control == nil || !sha256Pattern.MatchString(digest) {
+		return Package{}, errors.New("aptrepo: invalid verified deb identity")
+	}
+	pkg := *hint.control
+	pkg.SHA256 = digest
+	return pkg, nil
 }
 
 // ProbePackageCoordinateReader reads no package payload hash. The caller must
@@ -161,7 +173,7 @@ func ProbePackageCoordinateReader(ctx context.Context, reader PackageReader, com
 	if err != nil {
 		return UnverifiedPackageCoordinate{}, err
 	}
-	return UnverifiedPackageCoordinate{Name: pkg.Name, Source: pkg.Source, Version: pkg.Version, Architecture: pkg.Architecture}, nil
+	return UnverifiedPackageCoordinate{Name: pkg.Name, Source: pkg.Source, Version: pkg.Version, Architecture: pkg.Architecture, control: &pkg}, nil
 }
 
 // InspectPackageReaderAs parses and hashes one Debian package through a

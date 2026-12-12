@@ -280,12 +280,24 @@ func TestPruneInterruptedPublicationAndRemovalConverge(t *testing.T) {
 }
 
 func TestPruneRejectsChangedReplacementAndCancellationBeforeDeleting(t *testing.T) {
-	for _, change := range []string{"replacement", "replacement after pointer", "cancel after pointer"} {
+	for _, change := range []string{"replacement after scan", "replacement", "replacement after pointer", "cancel after pointer"} {
 		t.Run(change, func(t *testing.T) {
 			dir := pruneFixture(t, true)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			result, err := Prune(ctx, PruneOptions{Dir: dir, Fault: func(event Fault) error {
+				if event.Point == FaultAfterContentScan && change == "replacement after scan" {
+					// A new inode with the very same bytes is not the descriptor we inspected.
+					path := filepath.Join(dir, "new.rpm")
+					body, err := os.ReadFile(path)
+					if err != nil {
+						return err
+					}
+					if err := os.WriteFile(path+".new", body, 0o644); err != nil {
+						return err
+					}
+					return os.Rename(path+".new", path)
+				}
 				if event.Point == FaultBeforeStatValidation && change == "replacement" {
 					writePruneRPM(t, filepath.Join(dir, "new.rpm"), rpmFixture{Name: "pkg", Version: "4", Release: "1", Arch: "x86_64"})
 				}
@@ -704,5 +716,22 @@ func TestPruneAllSkippedPreservesMetadata(t *testing.T) {
 		if fileSHA(filepath.Join(dir, name)) != sum {
 			t.Fatalf("%s changed", name)
 		}
+	}
+}
+
+func TestPruneRenamedSourceCannotReplaceBinary(t *testing.T) {
+	dir := t.TempDir()
+	writePruneRPM(t, filepath.Join(dir, "binary.rpm"), rpmFixture{Name: "demo", Version: "1", Release: "1", Arch: "noarch"})
+	writePruneRPM(t, filepath.Join(dir, "renamed.rpm"), rpmFixture{Name: "demo", Version: "2", Release: "1", Arch: "noarch", ExtraTags: []rpmTag{rpmIntTag(1106, 1)}})
+	if _, err := Prune(context.Background(), PruneOptions{Dir: dir, Strict: true}); err == nil {
+		t.Fatal("strict prune accepted a source package")
+	}
+	result, err := Prune(context.Background(), PruneOptions{Dir: dir})
+	if err != nil || len(result.Removed) != 0 {
+		t.Fatalf("prune=%+v err=%v", result, err)
+	}
+	primary := readPrimaryXML(t, filepath.Join(dir, "repodata"))
+	if !bytes.Contains(primary, []byte("binary.rpm")) || bytes.Contains(primary, []byte("renamed.rpm")) {
+		t.Fatal("source RPM replaced a binary in the index")
 	}
 }

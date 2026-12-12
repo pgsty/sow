@@ -1491,7 +1491,8 @@ func TestDuplicateIngestDoesNotHealMissingOrCorruptPool(t *testing.T) {
 			if _, err := Add(context.Background(), opts); err != nil {
 				t.Fatal(err)
 			}
-			object, err := inspectRPMSnapshot(context.Background(), source, filepath.Base(source))
+			inspected, err := inspectRPMSnapshot(context.Background(), source, filepath.Base(source))
+			object := inspected.Object
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1552,7 +1553,13 @@ func TestIngestSameBatchContentConflictPreservesFirstObject(t *testing.T) {
 				t.Fatal(err)
 			}
 			sha := bytesSHA(data)
-			data[len(data)-1] ^= 1
+			if format == "rpm" {
+				// A distinct lead name leaves the package identity and all
+				// embedded checksums intact. Payload corruption is rejected earlier.
+				data[10] ^= 1
+			} else {
+				data[len(data)-1] ^= 1
+			}
 			second := filepath.Join(root, "b."+format)
 			if err := os.WriteFile(second, data, 0600); err != nil {
 				t.Fatal(err)
@@ -1581,21 +1588,9 @@ func TestIngestSourceCaseConflictBeforeAndWithinBatch(t *testing.T) {
 			if !insensitive {
 				t.Skip("requires a case-insensitive workspace; both spellings are valid on case-sensitive filesystems")
 			}
-			data, err := os.ReadFile("../../../third_party/cavaliergopher-rpm/testdata/centos-release-7-2.1511.el7.centos.2.10.x86_64.rpm")
-			if err != nil {
-				t.Fatal(err)
-			}
-			upper := bytes.ReplaceAll(data, []byte("centos-release"), []byte("Centos-release"))
-			if bytes.Equal(data, upper) {
-				t.Fatal("missing case mutation target")
-			}
 			first, second := filepath.Join(root, "a.rpm"), filepath.Join(root, "b.rpm")
-			if err := os.WriteFile(first, data, 0600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(second, upper, 0600); err != nil {
-				t.Fatal(err)
-			}
+			writeSyntheticSubpackageRPM(t, first, "centos-release", "7", "2.el7", "centos-release-7-2.el7.src.rpm")
+			writeSyntheticSubpackageRPM(t, second, "Centos-release", "7", "2.el7", "Centos-release-7-2.el7.src.rpm")
 			opts := AddOptions{WorkspaceOptions: ws, Repository: "repo", Dists: []string{"el9"}, Paths: []string{first, second}, Skip: true, Jobs: 2}
 			if existing {
 				opts.Paths = []string{first}
@@ -1647,5 +1642,129 @@ func TestAddDeduplicatesExplicitFileAndParentDirectoryAndRemoveLargeDirectory(t 
 	}
 	if _, err := os.Lstat(large); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("directory still exists after removeOwnedDirectory: %v", err)
+	}
+}
+
+// A second valid package for lifecycle tests. Editing the release in a signed
+// fixture would invalidate its embedded checksums.
+func secondManagedRPM(t *testing.T) string {
+	t.Helper()
+	path, err := filepath.Abs("../../../third_party/cavaliergopher-rpm/testdata/epel-release-7-5.noarch.rpm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestDEBEquivalentVersionsRejectedBeforeMutation(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	cfg := config.Default()
+	cfg.Repositories["repo"] = config.RepositoryConfig{Dists: map[string]config.DistConfig{"stable": {Format: "deb"}}}
+	writeManagedConfig(t, root, cfg)
+	if _, err := Init(ctx, InitOptions{Dir: root}); err != nil {
+		t.Fatal(err)
+	}
+	inputs := t.TempDir()
+	var files []string
+	for _, version := range []string{"1.0-1", "1.00-1"} {
+		data, err := managedDEBFixture("demo", version, "amd64", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		filename := filepath.Join(inputs, "demo_"+version+"_amd64.deb")
+		if err := os.WriteFile(filename, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, filename)
+	}
+	opts := AddOptions{WorkspaceOptions: WorkspaceOptions{Workdir: root, CWD: root}, Repository: "repo", Dists: []string{"stable"}, Jobs: 2}
+	reject := func(paths []string, skip bool) {
+		t.Helper()
+		before := managedTestSummary(t, root)
+		opts.Paths, opts.Skip = paths, skip
+		if _, err := Add(ctx, opts); !errors.Is(err, ErrRejected) || !errors.Is(err, aptrepo.ErrDuplicatePackageIdentity) {
+			t.Fatalf("skip=%t: expected identity conflict, got %v", skip, err)
+		}
+		if after := managedTestSummary(t, root); before != after || after.Status != "clean" {
+			t.Fatalf("rejection changed state: before=%+v after=%+v", before, after)
+		}
+	}
+	reject(files, true)
+	opts.Paths, opts.Skip = files[:1], false
+	if _, err := Add(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	reject(files[1:], false)
+	reject(files[1:], true)
+	opts.Paths, opts.Skip = files[:1], false
+	if _, err := Add(ctx, opts); err != nil {
+		t.Fatalf("retry after rejection: %v", err)
+	}
+}
+
+func TestManagedNewPackageReadBudget(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default()
+	cfg.Repositories["repo"] = config.RepositoryConfig{Dists: map[string]config.DistConfig{"stable": {Format: "deb"}, "el9": {Format: "rpm"}}}
+	writeManagedConfig(t, root, cfg)
+	if _, err := Init(context.Background(), InitOptions{Dir: root}); err != nil {
+		t.Fatal(err)
+	}
+	ws := WorkspaceOptions{Workdir: root, CWD: root}
+	inputs := t.TempDir()
+	rpm := decodeManagedFixture(t, "../../testdata/pgdg-redhat-nonfree-repo.rpm.b64", filepath.Join(inputs, "test.rpm"))
+	deb := filepath.Join(inputs, "test.deb")
+	data, err := managedBenchmarkDEBBytesWithPayload("demo", 2<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(deb, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ dist, path string }{{"el9", rpm}, {"stable", deb}} {
+		size, err := os.Stat(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, collector := workmetrics.Ensure(context.Background())
+		_, err = Add(ctx, AddOptions{WorkspaceOptions: ws, Repository: "repo", Dists: []string{tc.dist}, Paths: []string{tc.path}, Jobs: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		metrics := collector.Snapshot()
+		t.Logf("%s add: full reads=%d bytes=%d size=%d phases=%v", tc.dist, metrics.FullPackageReads, metrics.PayloadBytesRead, size.Size(), metrics.PayloadByPhase)
+		if metrics.FullPackageReads != 1 || metrics.PayloadBytesRead != size.Size() {
+			t.Errorf("unexpected add read count for %s", tc.dist)
+		}
+		ctx, collector = workmetrics.Ensure(context.Background())
+		if _, err := Add(ctx, AddOptions{WorkspaceOptions: ws, Repository: "repo", Dists: []string{tc.dist}, Paths: []string{tc.path}, Jobs: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if again := collector.Snapshot(); again.FullPackageReads != 1 || again.PayloadBytesRead != size.Size() {
+			t.Fatalf("unchanged re-add of %s: %+v", tc.dist, again)
+		}
+	}
+	before := managedTestSummary(t, root)
+	bad, err := os.ReadFile(rpm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	truncated := filepath.Join(inputs, "truncated.rpm")
+	if err := os.WriteFile(truncated, bad[:len(bad)-1], 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Add(context.Background(), AddOptions{WorkspaceOptions: ws, Repository: "repo", Dists: []string{"el9"}, Paths: []string{truncated}, Jobs: 1}); !errors.Is(err, ErrRejected) {
+		t.Fatalf("accepted truncated RPM: %v", err)
+	}
+	if after := managedTestSummary(t, root); after != before {
+		t.Fatalf("truncated RPM changed state: %+v", after)
+	}
+	ctx, collector := workmetrics.Ensure(context.Background())
+	if _, err := inspectRPMSnapshot(ctx, rpm, "test.rpm"); err != nil {
+		t.Fatal(err)
+	}
+	if got := collector.Snapshot().FullPackageReads; got != 1 {
+		t.Fatalf("signed snapshot inspection read %d times", got)
 	}
 }

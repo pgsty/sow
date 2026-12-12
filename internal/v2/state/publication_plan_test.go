@@ -1,7 +1,9 @@
 package state
 
 import (
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -21,7 +23,7 @@ func TestBuildPublicationPlanUsesIndependentProtocolPointerOrder(t *testing.T) {
 	}
 	input := PublicationPlanInput{
 		RepositoryID: "12345678-1234-4123-8123-123456789abc", TargetIdentity: strings.Repeat("a", 64), TargetGeneration: 1,
-		TargetManifest: manifest, Changes: DiffManifests(nil, manifest),
+		TargetManifest: manifest,
 	}
 	plan, err := BuildPublicationPlan(input)
 	if err != nil {
@@ -70,9 +72,10 @@ func TestBuildPublicationPlanUsesIndependentProtocolPointerOrder(t *testing.T) {
 func TestBuildPublicationPlanRejectsNonCanonicalAndIncompleteInputs(t *testing.T) {
 	base := []GenerationFile{{Path: "dists/noble/Release", Phase: "pointer", Size: 1, SHA256: strings.Repeat("1", 64)}}
 	valid := PublicationPlanInput{RepositoryID: "12345678-1234-4123-8123-123456789abc", TargetIdentity: strings.Repeat("a", 64), BaseCheckpoint: strings.Repeat("b", 64), TargetGeneration: 2, BaseManifest: base, TargetManifest: []GenerationFile{{Path: "dists/noble/Release", Phase: "pointer", Size: 2, SHA256: strings.Repeat("2", 64)}}}
-	valid.Changes = DiffManifests(valid.BaseManifest, valid.TargetManifest)
-	if _, err := BuildPublicationPlan(valid); err != nil {
-		t.Fatal(err)
+	unchanged := valid
+	unchanged.TargetManifest = base
+	if plan, err := BuildPublicationPlan(unchanged); err != nil || !plan.Empty() {
+		t.Fatalf("unchanged manifest: plan=%#v err=%v", plan, err)
 	}
 	updated, err := BuildPublicationPlan(valid)
 	if err != nil || updated.CommitUnits[0].Pointers[0].ExpectedOldSHA256 != strings.Repeat("1", 64) {
@@ -81,29 +84,27 @@ func TestBuildPublicationPlanRejectsNonCanonicalAndIncompleteInputs(t *testing.T
 
 	duplicate := valid
 	duplicate.TargetManifest = append(append([]GenerationFile(nil), valid.TargetManifest...), valid.TargetManifest[0])
-	duplicate.Changes = DiffManifests(duplicate.BaseManifest, duplicate.TargetManifest)
 	if _, err := BuildPublicationPlan(duplicate); err == nil {
 		t.Fatal("duplicate manifest path accepted")
 	}
 
 	unsorted := valid
-	unsorted.Changes = []FileChange{{Operation: "delete", Path: "z", Phase: "delete"}, valid.Changes[0]}
+	unsorted.TargetManifest = []GenerationFile{{Path: "pool/p/pkg/pkg.deb", Phase: "payload", Size: 1, SHA256: strings.Repeat("1", 64)}, valid.TargetManifest[0]}
 	if _, err := BuildPublicationPlan(unsorted); err == nil {
-		t.Fatal("non-canonical Changeset accepted")
+		t.Fatal("unordered target manifest accepted")
 	}
 
 	incompleteManifest := []GenerationFile{
 		{Path: "dists/noble/InRelease", Phase: "pointer", Size: 1, SHA256: strings.Repeat("1", 64)},
 		{Path: "dists/noble/Release", Phase: "pointer", Size: 2, SHA256: strings.Repeat("2", 64)},
 	}
-	incomplete := PublicationPlanInput{RepositoryID: valid.RepositoryID, TargetIdentity: valid.TargetIdentity, TargetGeneration: 1, TargetManifest: incompleteManifest, Changes: DiffManifests(nil, incompleteManifest)}
+	incomplete := PublicationPlanInput{RepositoryID: valid.RepositoryID, TargetIdentity: valid.TargetIdentity, TargetGeneration: 1, TargetManifest: incompleteManifest}
 	if _, err := BuildPublicationPlan(incomplete); err == nil {
 		t.Fatal("signed APT unit without Release.gpg accepted")
 	}
 
 	invalidPhase := valid
 	invalidPhase.TargetManifest = []GenerationFile{{Path: "pool/p/pkg/pkg.rpm", Phase: "metadata", Size: 1, SHA256: strings.Repeat("1", 64)}}
-	invalidPhase.Changes = DiffManifests(invalidPhase.BaseManifest, invalidPhase.TargetManifest)
 	if _, err := BuildPublicationPlan(invalidPhase); err == nil {
 		t.Fatal("manifest with phase inconsistent with single-payload layout accepted")
 	}
@@ -114,11 +115,11 @@ func TestBuildPublicationPlanRejectsNonCanonicalAndIncompleteInputs(t *testing.T
 		{Path: "dists/noble/Release.gpg", Phase: "pointer", Size: 1, SHA256: strings.Repeat("3", 64)},
 	}
 	unsignedTarget := []GenerationFile{{Path: "dists/noble/Release", Phase: "pointer", Size: 0, SHA256: strings.Repeat("4", 64)}}
-	modeChange := PublicationPlanInput{RepositoryID: valid.RepositoryID, TargetIdentity: valid.TargetIdentity, BaseCheckpoint: valid.BaseCheckpoint, TargetGeneration: 3, BaseManifest: signedBase, TargetManifest: unsignedTarget, Changes: DiffManifests(signedBase, unsignedTarget)}
+	modeChange := PublicationPlanInput{RepositoryID: valid.RepositoryID, TargetIdentity: valid.TargetIdentity, BaseCheckpoint: valid.BaseCheckpoint, TargetGeneration: 3, BaseManifest: signedBase, TargetManifest: unsignedTarget}
 	if _, err := BuildPublicationPlan(modeChange); !errors.Is(err, ErrConflict) {
 		t.Fatalf("signed-to-unsigned pointer deletion error=%v, want ErrConflict", err)
 	}
-	zeroPlan, err := BuildPublicationPlan(PublicationPlanInput{RepositoryID: valid.RepositoryID, TargetIdentity: valid.TargetIdentity, TargetGeneration: 1, TargetManifest: unsignedTarget, Changes: DiffManifests(nil, unsignedTarget)})
+	zeroPlan, err := BuildPublicationPlan(PublicationPlanInput{RepositoryID: valid.RepositoryID, TargetIdentity: valid.TargetIdentity, TargetGeneration: 1, TargetManifest: unsignedTarget})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,12 +131,12 @@ func TestBuildPublicationPlanRejectsNonCanonicalAndIncompleteInputs(t *testing.T
 
 func TestBuildPublicationPlanDeletionCandidateCarriesExactBaseEvidence(t *testing.T) {
 	base := []GenerationFile{{Path: "pool/p/pkg/old.rpm", Phase: "payload", Size: 42, SHA256: strings.Repeat("d", 64)}}
-	input := PublicationPlanInput{RepositoryID: "12345678-1234-4123-8123-123456789abc", TargetIdentity: strings.Repeat("a", 64), BaseCheckpoint: strings.Repeat("b", 64), TargetGeneration: 2, BaseManifest: base, TargetManifest: []GenerationFile{}, Changes: DiffManifests(base, nil)}
+	input := PublicationPlanInput{RepositoryID: "12345678-1234-4123-8123-123456789abc", TargetIdentity: strings.Repeat("a", 64), BaseCheckpoint: strings.Repeat("b", 64), TargetGeneration: 2, BaseManifest: base, TargetManifest: []GenerationFile{}}
 	plan, err := BuildPublicationPlan(input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan.DeleteCandidates) != 1 || plan.DeleteCandidates[0].Size != 42 || plan.DeleteCandidates[0].SHA256 != strings.Repeat("d", 64) || plan.DeleteCandidates[0].ExpectedOldSHA256 != strings.Repeat("d", 64) {
+	if plan.Empty() || len(plan.DeleteCandidates) != 1 || plan.DeleteCandidates[0].Size != 42 || plan.DeleteCandidates[0].SHA256 != strings.Repeat("d", 64) || plan.DeleteCandidates[0].ExpectedOldSHA256 != strings.Repeat("d", 64) {
 		t.Fatalf("deletion evidence=%#v", plan.DeleteCandidates)
 	}
 }
@@ -143,7 +144,7 @@ func TestBuildPublicationPlanDeletionCandidateCarriesExactBaseEvidence(t *testin
 func TestPublicationPlanRejectsPayloadOverwriteButReconcilesLegacyIdentity(t *testing.T) {
 	base := []GenerationFile{{Path: "pool/p/pkg/pkg.rpm", Phase: "payload", Size: 1, SHA256: strings.Repeat("a", 64)}}
 	target := []GenerationFile{{Path: base[0].Path, Phase: "payload", Size: 2, SHA256: strings.Repeat("b", 64)}}
-	input := PublicationPlanInput{RepositoryID: "12345678-1234-4123-8123-123456789abc", TargetIdentity: strings.Repeat("c", 64), BaseCheckpoint: strings.Repeat("d", 64), TargetGeneration: 2, BaseManifest: base, TargetManifest: target, Changes: DiffManifests(base, target)}
+	input := PublicationPlanInput{RepositoryID: "12345678-1234-4123-8123-123456789abc", TargetIdentity: strings.Repeat("c", 64), BaseCheckpoint: strings.Repeat("d", 64), TargetGeneration: 2, BaseManifest: base, TargetManifest: target}
 	if _, err := BuildPublicationPlan(input); err == nil {
 		t.Fatal("new payload overwrite accepted")
 	}
@@ -151,4 +152,62 @@ func TestPublicationPlanRejectsPayloadOverwriteButReconcilesLegacyIdentity(t *te
 	if err != nil || len(legacy.Payload) != 1 || legacy.Payload[0].ExpectedOldSHA256 != base[0].SHA256 {
 		t.Fatalf("legacy=%+v err=%v", legacy, err)
 	}
+}
+
+func TestManifestDiffAndWireOrder(t *testing.T) {
+	hash := strings.Repeat("a", 64)
+	pointer := GenerationFile{Path: "dists/stable/Release", Phase: "pointer", Size: 12, SHA256: hash}
+	kept := GenerationFile{Path: "pool/k/kept.deb", Phase: "payload", Size: 1, SHA256: hash}
+	old := GenerationFile{Path: "pool/o/old.deb", Phase: "payload", Size: 2, SHA256: hash}
+	added := GenerationFile{Path: "pool/a/added.deb", Phase: "payload", Size: 3, SHA256: hash}
+	base := []GenerationFile{old, pointer, kept}
+	pointer.Size++
+	target := []GenerationFile{kept, added, pointer}
+	want := []FileChange{
+		{Operation: "add", Path: added.Path, Phase: added.Phase, Size: added.Size, SHA256: hash},
+		{Operation: "update", Path: pointer.Path, Phase: pointer.Phase, Size: pointer.Size, SHA256: hash},
+		{Operation: "delete", Path: old.Path, Phase: "delete"},
+	}
+	if got := DiffManifests(base, target); !reflect.DeepEqual(got, want) {
+		t.Fatalf("unexpected changes: %+v", got)
+	}
+	wire := fmt.Sprintf("%s 13 pointer dists/stable/Release\n%s 3 payload pool/a/added.deb\n%s 1 payload pool/k/kept.deb\n", hash, hash, hash)
+	body, digest, err := ManifestBytes(target)
+	if err != nil || string(body) != wire || digest != fmt.Sprintf("%x", sha256.Sum256([]byte(wire))) {
+		t.Fatalf("manifest=%q digest=%s err=%v", body, digest, err)
+	}
+	if base[0] != old || target[0] != kept {
+		t.Fatal("caller-owned manifest was reordered")
+	}
+}
+
+func BenchmarkManifest50K(b *testing.B) {
+	files := make([]GenerationFile, 50001)
+	hash := strings.Repeat("a", 64)
+	files[0] = GenerationFile{Path: "dists/stable/Release", Phase: "pointer", Size: 1, SHA256: hash}
+	for i := 1; i < len(files); i++ {
+		files[i] = GenerationFile{Path: fmt.Sprintf("pool/p/pkg/pkg-%05d.deb", i), Phase: "payload", Size: int64(i), SHA256: hash}
+	}
+	target := append([]GenerationFile(nil), files...)
+	target[0].SHA256 = strings.Repeat("b", 64)
+	input := PublicationPlanInput{
+		RepositoryID: "12345678-1234-4123-8123-123456789abc", TargetIdentity: hash, BaseCheckpoint: hash,
+		TargetGeneration: 2, BaseManifest: files, TargetManifest: target,
+	}
+	b.Run("diff", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if len(DiffManifests(files, target)) != 1 {
+				b.Fatal("incorrect change count")
+			}
+		}
+	})
+	b.Run("plan", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if plan, err := BuildPublicationPlan(input); err != nil || len(plan.CommitUnits) != 1 {
+				b.Fatalf("incorrect plan: %v", err)
+			}
+		}
+	})
 }

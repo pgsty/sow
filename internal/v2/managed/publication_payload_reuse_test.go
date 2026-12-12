@@ -304,7 +304,7 @@ func testLegacyPayloadAttempt(t *testing.T, root string, ws WorkspaceOptions, cf
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := state.ReconcileLegacyPublicationPlan(state.PublicationPlanInput{RepositoryID: identity.RepositoryID, TargetIdentity: binding.TargetIdentity, BaseCheckpoint: checkpoint.CheckpointIdentity, TargetGeneration: built.Generation, BaseManifest: base, TargetManifest: next, Changes: state.DiffManifests(base, next)})
+	plan, err := state.ReconcileLegacyPublicationPlan(state.PublicationPlanInput{RepositoryID: identity.RepositoryID, TargetIdentity: binding.TargetIdentity, BaseCheckpoint: checkpoint.CheckpointIdentity, TargetGeneration: built.Generation, BaseManifest: base, TargetManifest: next})
 	if err != nil {
 		t.Fatal(err)
 	}

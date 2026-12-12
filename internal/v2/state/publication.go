@@ -629,7 +629,11 @@ func (s *Store) AbandonPublicationAttempt(ctx context.Context, attemptIdentity s
 	}
 	basePaths := map[string]struct{}{}
 	if base.Valid {
-		liveBase, err := publicationLiveInventoryTx(ctx, tx, base.String)
+		checkpoint, err := getAppliedCheckpointTx(ctx, tx, base.String)
+		if err != nil {
+			return err
+		}
+		liveBase, err := publicationLiveInventoryTx(ctx, tx, checkpoint)
 		if err != nil {
 			return err
 		}
@@ -802,7 +806,7 @@ func (s *Store) PutAppliedCheckpoint(ctx context.Context, checkpoint *AppliedChe
 	if err != nil {
 		return err
 	}
-	_, digest, err := ManifestBytes(manifest)
+	digest, err := ManifestDigest(manifest)
 	if err != nil || digest != checkpoint.ManifestSHA256 {
 		return errors.Join(errors.New("checkpoint manifest differs from Generation"), err)
 	}

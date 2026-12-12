@@ -19,7 +19,6 @@ import (
 	"github.com/pgsty/sow/internal/v2/config"
 	"github.com/pgsty/sow/internal/v2/plain"
 	"github.com/pgsty/sow/internal/v2/signing"
-	"github.com/pgsty/sow/internal/v2/state"
 	"github.com/pgsty/sow/internal/yumrepo"
 )
 
@@ -57,7 +56,7 @@ func TestPassfileDoesNotAffectRPMPublicVerification(t *testing.T) {
 		t.Fatalf("verification resolved an unused password source: %v", err)
 	}
 	input := decodeManagedFixture(t, "../../testdata/pgdg-redhat-nonfree-repo.rpm.b64", filepath.Join(t.TempDir(), "package.rpm"))
-	if _, err := policy.prepare(ctx, input, "package.rpm", state.PackageObject{}); err == nil {
+	if _, err := policy.prepare(ctx, input, "package.rpm", inspectedInput{}); err == nil {
 		t.Fatal("actual signing ignored the invalid password source")
 	}
 }

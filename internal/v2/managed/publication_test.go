@@ -1,13 +1,15 @@
 package managed
 
 import (
-	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -556,19 +558,7 @@ func TestFilesystemTargetGCRecognizesAbandonedObjectEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstRPM := filepath.Join(fixture.root, "inputs", "package.rpm")
-	secondRPM := filepath.Join(fixture.root, "inputs", "package2.rpm")
-	body, err := os.ReadFile(firstRPM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	updated := bytes.ReplaceAll(body, []byte("20PGDG"), []byte("21PGDG"))
-	if bytes.Equal(updated, body) {
-		t.Fatal("RPM fixture release marker was absent")
-	}
-	if err := os.WriteFile(secondRPM, updated, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	secondRPM := secondManagedRPM(t)
 	added, err := Add(ctx, AddOptions{
 		WorkspaceOptions: fixture.options, Repository: "repo", Dists: []string{"el9"}, Paths: []string{secondRPM}, Jobs: 1,
 	})
@@ -860,6 +850,34 @@ func TestFilesystemTargetGCEvidenceDeletionCrashReplayAndLiveInventory(t *testin
 	if err != nil || !noop.Noop || noop.Checkpoint != second.Checkpoint {
 		t.Fatalf("post-deletion noop publish=%#v err=%v", noop, err)
 	}
+
+	// The old checkpoint inventory still contains the deleted object.
+	// Publishing the same bytes again must start a fresh local grace window.
+	cfg, err := config.Load(filepath.Join(fixture.root, config.ConfigFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := cfg.Targets["local"]
+	target.MaxCacheTTL = "1h"
+	cfg.Targets["local"] = target
+	writeManagedConfig(t, fixture.root, cfg)
+	if _, err := Add(ctx, AddOptions{WorkspaceOptions: fixture.options, Repository: "repo", Dists: []string{"el9"},
+		Paths: []string{filepath.Join(fixture.root, "inputs", "package.rpm")}, Jobs: 1}); err != nil {
+		t.Fatal(err)
+	}
+	readdedAt := secondPublishAt.Add(time.Minute)
+	if _, err := Publish(ctx, PublishOptions{WorkspaceOptions: fixture.options, Target: "local", Rebind: true, now: func() time.Time { return readdedAt }}); err != nil {
+		t.Fatal(err)
+	}
+	store, err = state.OpenReadOnly(filepath.Join(fixture.root, ".sow", "repo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	roots, err := store.LocalPublicationRoots(ctx, readdedAt.Add(time.Minute), []string{fixture.object.PoolPath})
+	if err != nil || !roots.StateComplete || len(roots.MinimumRoots) != 1 || roots.MinimumRoots[0].SHA256 != fixture.object.SHA256 {
+		t.Fatalf("republished payload lost its grace window: %+v err=%v", roots, err)
+	}
 }
 
 func TestPublicationAttemptsAndCheckpointsAreTargetScoped(t *testing.T) {
@@ -1091,5 +1109,139 @@ func TestTargetGCLegacyInvertedGraceDeadlinesConverge(t *testing.T) {
 	noopPub, err := Publish(ctx, PublishOptions{WorkspaceOptions: ws, Target: "local", now: clock})
 	if err != nil || !noopPub.Noop {
 		t.Fatalf("follow-up publish=%#v err=%v, want noop", noopPub, err)
+	}
+}
+
+func TestPublicationRebindChecksNewRouteBeforeNoop(t *testing.T) {
+	ctx := context.Background()
+	fixture, _, publicRoot := filesystemPublishFixture(t)
+	opts := PublishOptions{WorkspaceOptions: fixture.options, Target: "local"}
+	first, err := Publish(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(filepath.Join(fixture.root, config.ConfigFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hits atomic.Int32
+	var serve atomic.Bool
+	files := http.FileServer(http.Dir(publicRoot))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if !serve.Load() {
+			http.NotFound(w, r)
+			return
+		}
+		files.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	target := cfg.Targets["local"]
+	target.PublicEndpoint = server.URL + "/"
+	cfg.Targets["local"] = target
+	writeManagedConfig(t, fixture.root, cfg)
+	opts.Rebind = true
+	if _, err := Publish(ctx, opts); err == nil || hits.Load() == 0 {
+		t.Fatalf("new route checks=%d err=%v", hits.Load(), err)
+	}
+	opts.Rebind = false
+	if _, err := Publish(ctx, opts); !errors.Is(err, state.ErrConflict) {
+		t.Fatalf("failed rebind persisted: %v", err)
+	}
+	serve.Store(true)
+	opts.Rebind = true
+	again, err := Publish(ctx, opts)
+	if err != nil || !again.Noop || again.Checkpoint != first.Checkpoint {
+		t.Fatalf("rebind=%+v err=%v", again, err)
+	}
+	before := hits.Load()
+	opts.Rebind = false
+	if result, err := Publish(ctx, opts); err != nil || !result.Noop || hits.Load() != before {
+		t.Fatalf("unchanged noop checked new route again: result=%+v err=%v", result, err)
+	}
+}
+
+func TestLocalGCGraceIsNotRenewedByUnrelatedPublication(t *testing.T) {
+	ctx := context.Background()
+	fixture, _, remote := filesystemPublishFixture(t)
+	cfg, err := config.Load(filepath.Join(fixture.root, config.ConfigFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := cfg.Targets["local"]
+	target.MaxCacheTTL = "1h"
+	cfg.Targets["local"] = target
+	writeManagedConfig(t, fixture.root, cfg)
+	start := time.Now().UTC().Add(time.Second)
+	now := start
+	opts := PublishOptions{WorkspaceOptions: fixture.options, Target: "local", now: func() time.Time { return now }}
+	if _, err := Publish(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDist(ctx, DistNewOptions{WorkspaceOptions: fixture.options, Repository: "repo", Name: "el8", Format: "rpm"}); err != nil {
+		t.Fatal(err)
+	}
+	now = start.Add(30 * time.Minute)
+	if _, err := Publish(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	store, err := state.OpenReadOnly(filepath.Join(fixture.root, ".sow", "repo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, tc := range []struct {
+		elapsed time.Duration
+		want    int
+	}{{59 * time.Minute, 1}, {61 * time.Minute, 0}} {
+		roots, err := store.LocalPublicationRoots(ctx, start.Add(tc.elapsed), []string{fixture.object.PoolPath})
+		if err != nil || !roots.StateComplete || len(roots.MinimumRoots) != tc.want {
+			t.Fatalf("after %s roots=%+v err=%v", tc.elapsed, roots, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(remote, fixture.object.PoolPath)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLocalGCWhenPublishedTargetRemoved(t *testing.T) {
+	ctx := context.Background()
+	fixture, _, remote := filesystemPublishFixture(t)
+	if _, err := Publish(ctx, PublishOptions{WorkspaceOptions: fixture.options, Target: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(filepath.Join(fixture.root, config.ConfigFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(cfg.Targets, "local")
+	writeManagedConfig(t, fixture.root, cfg)
+	result, err := LocalGC(ctx, LocalGCOptions{WorkspaceOptions: fixture.options, Repository: "repo"})
+	if err != nil || result.Objects != 1 {
+		t.Fatalf("local gc=%+v err=%v", result, err)
+	}
+	if _, err := os.Stat(filepath.Join(remote, fixture.object.PoolPath)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPublishRejectsChangedLedgerDigestBeforeNoop(t *testing.T) {
+	ctx := context.Background()
+	fixture, _, _ := filesystemPublishFixture(t)
+	opts := PublishOptions{WorkspaceOptions: fixture.options, Target: "local"}
+	first, err := Publish(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := state.OpenExisting(filepath.Join(fixture.root, ".sow", "repo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, updateErr := store.DB().ExecContext(ctx, `UPDATE generations SET manifest_sha256=? WHERE generation=?`, strings.Repeat("0", 64), first.Generation)
+	if err := errors.Join(updateErr, store.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := Publish(ctx, opts); !errors.Is(err, ErrIntegrity) || result.Noop {
+		t.Fatalf("corrupt generation was accepted: %+v err=%v", result, err)
 	}
 }

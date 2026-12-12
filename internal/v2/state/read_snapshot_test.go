@@ -402,7 +402,7 @@ func TestSOW013SupplementValidateGenerationLedger(t *testing.T) {
 	if err := writer.ValidateGenerationLedger(ctx); err != nil {
 		t.Fatal(err)
 	}
-	reader, ctx, fired := sow013GatedReader(t, writer, "SELECT generation, previous_generation, operation_id, manifest_sha256 FROM generations ORDER BY generation", func(ctx context.Context) error {
+	reader, ctx, fired := sow013GatedReader(t, writer, "FROM generations AS g LEFT JOIN operations AS o ON o.id = g.operation_id ORDER BY g.generation", func(ctx context.Context) error {
 		if err := writer.BeginOperation(ctx, Operation{ID: "2", Kind: "dist.new", State: OperationBuilt, PayloadJSON: `{}`}); err != nil {
 			return err
 		}
@@ -815,7 +815,7 @@ func TestSOW013CompositeCancellationReleasesSnapshot(t *testing.T) {
 				"check":     "SELECT revision, target_identity, target_storage_id",
 				"roots":     "SELECT target_identity, revision, target_storage_id",
 				"gc":        "WHERE p.storage = 'pool'",
-				"ledger":    "SELECT generation, previous_generation, operation_id, manifest_sha256 FROM generations ORDER BY generation",
+				"ledger":    "FROM generations AS g LEFT JOIN operations AS o ON o.id = g.operation_id ORDER BY g.generation",
 			}[name]
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -901,5 +901,47 @@ func TestSOW013PublicationManifestReadFailureIsNotIncompleteEvidence(t *testing.
 	}
 	if observer.rollbacks.Load() != 1 || observer.openRows.Load() != 0 {
 		t.Fatal("failed root read leaked its transaction")
+	}
+}
+
+func TestCheckedGenerationHeadReadsOnlyLastTwoManifests(t *testing.T) {
+	writer, _, manifest := sow013CompositeFixture(t)
+	ctx := context.Background()
+	for i := 2; i <= 6; i++ {
+		id := fmt.Sprint(i)
+		if err := writer.BeginOperation(ctx, Operation{ID: id, Kind: "dist.new", State: OperationBuilt, PayloadJSON: "{}"}); err != nil {
+			t.Fatal(err)
+		}
+		dist := Dist{Name: "dist" + id, Format: "deb", EffectiveConfigSHA256: "cfg", BuiltGeneration: GenerationID(i), Architectures: []Architecture{{Family: "x86_64", EcosystemArch: "amd64"}}}
+		if err := writer.FinalizeDistAdd(ctx, id, dist, manifest, DiffManifests(manifest, manifest)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reads := 0
+	reader := sow013ObservedReader(t, writer, func(_ context.Context, query string) error {
+		if strings.Contains(query, "SELECT path, phase, size, sha256 FROM generation_files WHERE generation = ?") {
+			reads++
+		}
+		return nil
+	}, &sow013ReadObserver{})
+	head, err := reader.CheckedGenerationHead(ctx)
+	if err != nil || !reflect.DeepEqual(head.Manifest, manifest) || reads != 2 {
+		t.Fatalf("head=%v reads=%d err=%v", head, reads, err)
+	}
+	reads = 0
+	if err := reader.ValidateGenerationLedger(ctx); err != nil || reads != 6 {
+		t.Fatalf("full audit reads=%d err=%v", reads, err)
+	}
+	if _, err := writer.db.Exec("UPDATE generation_files SET size=size+1 WHERE generation=?", GenerationID(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.ValidateGenerationLedger(ctx); !errors.Is(err, ErrConflict) {
+		t.Fatalf("audit missed damaged history: %v", err)
+	}
+	if _, err := writer.db.Exec("UPDATE generation_files SET size=size+1 WHERE generation=?", GenerationID(5)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.CheckedGenerationHead(ctx); !errors.Is(err, ErrConflict) {
+		t.Fatalf("head accepted a damaged predecessor: %v", err)
 	}
 }

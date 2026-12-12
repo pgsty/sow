@@ -180,32 +180,6 @@ func inspectRPMSignaturePacket(id int, name string, packet []byte) (embeddedRPMS
 // RPMSignatureNeutralDigest hashes the immutable main header and payload while
 // excluding the mutable RPM signature header. It lets callers prove that an
 // external signing helper changed only signature material.
-func RPMSignatureNeutralOffset(ctx context.Context, r io.ReadSeeker) (_ int64, resultErr error) {
-	if ctx == nil || r == nil {
-		return 0, fmt.Errorf("%w: invalid RPM reader", ErrInvalidPackage)
-	}
-	original, err := r.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return 0, fmt.Errorf("%w: read RPM offset: %v", ErrInvalidPackage, err)
-	}
-	defer func() {
-		if _, err := r.Seek(original, io.SeekStart); err != nil && resultErr == nil {
-			resultErr = fmt.Errorf("%w: restore RPM offset: %v", ErrInvalidPackage, err)
-		}
-	}()
-	if _, err := r.Seek(0, io.SeekStart); err != nil {
-		return 0, fmt.Errorf("%w: seek RPM start: %v", ErrInvalidPackage, err)
-	}
-	if _, err := crpm.ReadSignatureHeader(&contextReader{ctx: ctx, r: r}); err != nil {
-		return 0, fmt.Errorf("%w: parse RPM signature header: %v", ErrInvalidPackage, err)
-	}
-	offset, err := r.Seek(0, io.SeekCurrent)
-	if err != nil || offset <= 0 {
-		return 0, fmt.Errorf("%w: locate RPM signature-neutral bytes: %v", ErrInvalidPackage, err)
-	}
-	return offset, nil
-}
-
 func RPMSignatureNeutralDigest(ctx context.Context, r io.ReadSeeker) (_ string, resultErr error) {
 	if ctx == nil {
 		return "", errors.New("yumrepo: nil context")
@@ -1043,35 +1017,6 @@ func signedRPMRange(tagID int, layout rpmVerificationLayout) (RPMSignatureCovera
 	default:
 		return RPMSignatureCoverageHeaderPayload, layout.mainHeaderStart, layout.fileEnd - layout.mainHeaderStart
 	}
-}
-
-func verifySignedRPMPayloadDigest(ctx context.Context, r io.ReadSeeker, layout rpmVerificationLayout) (string, string, error) {
-	if len(layout.payloadDigests) != 1 {
-		return "", "", fmt.Errorf("%w: signed RPM header must contain exactly one payload digest, got %d", ErrRPMPackageSignature, len(layout.payloadDigests))
-	}
-	digest := strings.ToLower(layout.payloadDigests[0])
-	hasher, algorithm, encodedBytes, err := rpmPayloadHasher(layout.payloadHashAlgo)
-	if err != nil {
-		return "", "", err
-	}
-	if len(digest) != encodedBytes*2 {
-		return "", "", fmt.Errorf("%w: signed %s payload digest has length %d, want %d", ErrRPMPackageSignature, algorithm, len(digest), encodedBytes*2)
-	}
-	if _, err := hex.DecodeString(digest); err != nil {
-		return "", "", fmt.Errorf("%w: signed %s payload digest is not hexadecimal", ErrRPMPackageSignature, algorithm)
-	}
-	if _, err := r.Seek(layout.mainHeaderEnd, io.SeekStart); err != nil {
-		return "", "", fmt.Errorf("%w: seek RPM payload: %v", ErrRPMPackageSignature, err)
-	}
-	payloadBytes := layout.fileEnd - layout.mainHeaderEnd
-	if _, err := io.CopyN(hasher, &contextReader{ctx: ctx, r: r}, payloadBytes); err != nil {
-		return "", "", fmt.Errorf("%w: hash RPM payload: %w", ErrRPMPackageSignature, err)
-	}
-	actual := hex.EncodeToString(hasher.Sum(nil))
-	if actual != digest {
-		return "", "", fmt.Errorf("%w: signed %s payload digest mismatch", ErrRPMPackageSignature, algorithm)
-	}
-	return algorithm, digest, nil
 }
 
 func rpmPayloadHasher(algorithm int) (hash.Hash, string, int, error) {

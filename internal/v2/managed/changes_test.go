@@ -306,3 +306,34 @@ func assertExternalTreeMatches(t *testing.T, ctx context.Context, sourceRoot, ta
 		t.Fatalf("external consumer tree differs:\nsource=%#v\ntarget=%#v", source, target)
 	}
 }
+
+func TestEmptyRepositoryChangesAndExplicitDistArchitectures(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	cfg := config.Default()
+	cfg.Repositories["repo"] = config.RepositoryConfig{}
+	writeManagedConfig(t, root, cfg)
+	if _, err := Init(ctx, InitOptions{Dir: root}); err != nil {
+		t.Fatal(err)
+	}
+	ws := WorkspaceOptions{Workdir: root, CWD: root}
+	base := state.GenerationID(99)
+	if _, err := Changes(ctx, ChangesOptions{WorkspaceOptions: ws, Repository: "repo", Base: &base}); !errors.Is(err, ErrRejected) {
+		t.Fatalf("accepted a future changes base in an empty repository: %v", err)
+	}
+	opts := DistNewOptions{WorkspaceOptions: ws, Repository: "repo", Name: "stable", Format: "deb", Architectures: []string{"amd64"}}
+	dist, err := NewDist(ctx, opts)
+	if err != nil || len(dist.Architectures) != 1 || dist.Architectures[0].Family != "x86_64" {
+		t.Fatalf("dist=%+v err=%v", dist, err)
+	}
+	opts.Architectures = []string{"x86_64"}
+	if again, err := NewDist(ctx, opts); err != nil || again.Generation != dist.Generation {
+		t.Fatalf("retry=%+v err=%v", again, err)
+	}
+	for _, arch := range [][]string{{"aarch64"}, {"amd64", "x86_64"}, {"nonesuch"}} {
+		opts.Architectures = arch
+		if _, err := NewDist(ctx, opts); !errors.Is(err, ErrRejected) {
+			t.Fatalf("accepted conflicting or invalid architectures %v: %v", arch, err)
+		}
+	}
+}

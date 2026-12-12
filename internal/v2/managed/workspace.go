@@ -825,6 +825,7 @@ func ensureWorkspaceLock(root string) (bool, error) {
 	stateRoot := filepath.Join(root, ".sow")
 	path := filepath.Join(stateRoot, "workspace.lock")
 	bootstrapDeadline := time.Now().Add(2 * time.Second)
+bootstrap:
 	for {
 		info, err := os.Lstat(path)
 		if err == nil {
@@ -856,8 +857,12 @@ func ensureWorkspaceLock(root string) (bool, error) {
 			created, createErr := durableEnsureRegularFile(path, 0o600)
 			return created, createErr
 		}
-		if len(entries) == 1 && entries[0].Name == "workspace.lock" {
-			continue
+		// Another init can create both the lock and the layout between
+		// Lstat and enumeration. Re-check the lock in either case.
+		for _, entry := range entries {
+			if entry.Name == "workspace.lock" {
+				continue bootstrap
+			}
 		}
 		return false, fmt.Errorf("%w: workspace.lock is missing from non-empty .sow; stop all SOW processes and jobs for this workspace, then exclusively create an empty .sow/workspace.lock as the workspace owner (0600) and rerun sow init", ErrIntegrity)
 	}

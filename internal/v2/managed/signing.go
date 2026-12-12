@@ -349,47 +349,47 @@ func (policy rpmSigningPolicy) credential(ctx context.Context) (signing.Source, 
 	return signing.Select(ctx, policy.workspaceRoot, policy.passfile, "")
 }
 
-func (policy rpmSigningPolicy) prepare(ctx context.Context, snapshot, basename string, object state.PackageObject) (state.PackageObject, error) {
+func (policy rpmSigningPolicy) prepare(ctx context.Context, snapshot, basename string, input inspectedInput) (inspectedInput, error) {
 	if policy.mode == "never" {
 		signatureKey, err := inspectStructuralRPMKeyID(ctx, snapshot)
 		if err != nil {
-			return state.PackageObject{}, err
+			return inspectedInput{}, err
 		}
-		object.SignatureKey = signatureKey
-		return object, nil
+		input.Object.SignatureKey = signatureKey
+		return input, nil
 	}
 	wanted := policy.trusted
 	if policy.mode == "always" {
 		wanted = policy.current
 	}
 	if fingerprint, ok := verifiedRPMSigner(ctx, snapshot, wanted); ok {
-		object.SignatureKey = fingerprint
-		return object, nil
+		input.Object.SignatureKey = fingerprint
+		return input, nil
 	}
 	hadSignature, err := hasStructuralRPMSignature(ctx, snapshot)
 	if err != nil {
-		return state.PackageObject{}, err
+		return inspectedInput{}, err
 	}
-	neutralBefore := object.PayloadSHA256
+	neutralBefore := input.Object.PayloadSHA256
 	credential, err := policy.credential(ctx)
 	if err != nil {
-		return state.PackageObject{}, err
+		return inspectedInput{}, err
 	}
 	if err := signManagedRPM(ctx, snapshot, policy.keyID, hadSignature, credential); err != nil {
-		return state.PackageObject{}, err
+		return inspectedInput{}, err
 	}
 	final, err := inspectRPMSnapshot(ctx, snapshot, basename)
 	if err != nil {
-		return state.PackageObject{}, fmt.Errorf("managed: inspect signed RPM: %w", err)
+		return inspectedInput{}, fmt.Errorf("managed: inspect signed RPM: %w", err)
 	}
-	if final.Coordinate != object.Coordinate || final.PayloadSHA256 != neutralBefore {
-		return state.PackageObject{}, fmt.Errorf("%w: RPM signing changed logical identity or signature-neutral payload", ErrIntegrity)
+	if final.Object.Coordinate != input.Object.Coordinate || final.Object.PayloadSHA256 != neutralBefore {
+		return inspectedInput{}, fmt.Errorf("%w: RPM signing changed logical identity or signature-neutral payload", ErrIntegrity)
 	}
 	fingerprint, ok := verifiedRPMSigner(ctx, snapshot, policy.current)
 	if !ok {
-		return state.PackageObject{}, errors.New("managed: RPM signing output is not verified by the configured key")
+		return inspectedInput{}, errors.New("managed: RPM signing output is not verified by the configured key")
 	}
-	final.SignatureKey = fingerprint
+	final.Object.SignatureKey = fingerprint
 	return final, nil
 }
 

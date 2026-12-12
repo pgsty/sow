@@ -110,6 +110,23 @@ func Publish(ctx context.Context, opts PublishOptions) (result PublishResult, re
 		return result, err
 	}
 	if opts.Rebind {
+		// Verify the new public route before committing the binding. A failed
+		// check must leave a plain retry unable to report a successful noop.
+		previous, getErr := store.GetPublicationTarget(ctx, binding.TargetIdentity)
+		if getErr != nil && !errors.Is(getErr, state.ErrNotFound) {
+			return result, getErr
+		}
+		if getErr == nil && previous.Binding.PublicEndpoint != binding.PublicEndpoint && previous.Head.CheckpointIdentity != "" {
+			if backend == nil {
+				backend, err = newPublicationBackend(targetConfig)
+				if err != nil {
+					return result, err
+				}
+			}
+			if err := verifyReboundPointers(ctx, backend, store, previous.Head); err != nil {
+				return result, fmt.Errorf("verify new public endpoint: %w", err)
+			}
+		}
 		err = store.RebindPublicationTarget(ctx, state.PublicationTargetRebind{Binding: binding, Reason: "operator_rebind", OperatorConfirmed: true})
 	} else {
 		err = store.BindPublicationTarget(ctx, binding)
@@ -164,27 +181,30 @@ func Publish(ctx context.Context, opts PublishOptions) (result PublishResult, re
 	baseManifest := []state.GenerationFile{}
 	baseInventory := []state.PublicationInventoryObject{}
 	if targetSnapshot.Head.CheckpointIdentity != "" {
-		checkpoint, err := store.GetAppliedCheckpoint(ctx, targetSnapshot.Head.CheckpointIdentity)
+		checkpoint, live, err := store.PublicationCheckpointInventory(ctx, targetSnapshot.Head.CheckpointIdentity)
 		if err != nil {
 			return result, err
 		}
 		if checkpoint.TargetIdentity != binding.TargetIdentity || checkpoint.RepositoryID != identity.RepositoryID || checkpoint.Generation != targetSnapshot.Head.Generation || checkpoint.ManifestSHA256 != targetSnapshot.Head.ManifestSHA256 {
 			return result, fmt.Errorf("%w: target head and checkpoint differ", ErrIntegrity)
 		}
-		baseManifest, err = store.GenerationManifest(ctx, checkpoint.Generation)
-		if err != nil {
-			return result, err
-		}
-		baseInventory, err = store.PublicationLiveInventory(ctx, checkpoint.CheckpointIdentity)
-		if err != nil {
-			return result, err
+		baseInventory = live
+		if checkpoint.Generation == targetGeneration {
+			if checkpoint.ManifestSHA256 != manifestSHA {
+				return result, fmt.Errorf("%w: published generation identity changed", ErrIntegrity)
+			}
+			baseManifest = targetManifest
+		} else {
+			baseManifest, err = verifiedGenerationManifest(ctx, store, checkpoint.Generation, checkpoint.ManifestSHA256)
+			if err != nil {
+				return result, err
+			}
 		}
 	}
-	changes := state.DiffManifests(baseManifest, targetManifest)
 	planInput := state.PublicationPlanInput{
 		RepositoryID: identity.RepositoryID, TargetIdentity: binding.TargetIdentity,
 		BaseCheckpoint: targetSnapshot.Head.CheckpointIdentity, TargetGeneration: targetGeneration,
-		BaseManifest: baseManifest, TargetManifest: targetManifest, Changes: changes,
+		BaseManifest: baseManifest, TargetManifest: targetManifest,
 	}
 	plan, err := state.BuildPublicationPlan(planInput)
 	if errors.Is(err, state.ErrPoolPathConflict) && activeErr == nil {
@@ -196,6 +216,9 @@ func Publish(ctx context.Context, opts PublishOptions) (result PublishResult, re
 	}
 	if err != nil {
 		return result, fmt.Errorf("%w: build target publication plan: %v", ErrIntegrity, err)
+	}
+	if plan.ManifestSHA256 != manifestSHA {
+		return result, fmt.Errorf("%w: publication source differs from generation %d", ErrIntegrity, targetGeneration)
 	}
 	ignoredStages := publicationStagePaths(plan, active.AttemptIdentity, activeErr == nil)
 	orphans, err := store.ListPublicationAbandonedObjects(ctx, binding.TargetIdentity)
@@ -224,7 +247,7 @@ func Publish(ctx context.Context, opts PublishOptions) (result PublishResult, re
 		if err := rejectPayloadPathConflicts(baseInventory, plan.Payload, caseInsensitiveTarget); err != nil {
 			return result, err
 		}
-		if len(changes) == 0 {
+		if plan.Empty() {
 			result.Checkpoint, result.Phase, result.Objects, result.Noop = targetSnapshot.Head.CheckpointIdentity, "applied", len(remoteBefore), true
 			return result, nil
 		}
@@ -458,15 +481,12 @@ func AbandonPublication(ctx context.Context, opts PublicationAbandonOptions) (re
 	baseManifest := []state.GenerationFile{}
 	baseInventory := []state.PublicationInventoryObject{}
 	if active.BaseCheckpoint != "" {
-		checkpoint, err := store.GetAppliedCheckpoint(ctx, active.BaseCheckpoint)
+		checkpoint, live, err := store.PublicationCheckpointInventory(ctx, active.BaseCheckpoint)
 		if err != nil {
 			return result, err
 		}
-		baseManifest, err = store.GenerationManifest(ctx, checkpoint.Generation)
-		if err != nil {
-			return result, err
-		}
-		baseInventory, err = store.PublicationLiveInventory(ctx, active.BaseCheckpoint)
+		baseInventory = live
+		baseManifest, err = verifiedGenerationManifest(ctx, store, checkpoint.Generation, checkpoint.ManifestSHA256)
 		if err != nil {
 			return result, err
 		}
@@ -475,7 +495,6 @@ func AbandonPublication(ctx context.Context, opts PublicationAbandonOptions) (re
 		RepositoryID: identity.RepositoryID, TargetIdentity: binding.TargetIdentity,
 		BaseCheckpoint: active.BaseCheckpoint, TargetGeneration: active.TargetGeneration,
 		BaseManifest: baseManifest, TargetManifest: targetManifest,
-		Changes: state.DiffManifests(baseManifest, targetManifest),
 	})
 	if err != nil || plan.PlanSHA256 != active.PlanSHA256 || plan.ManifestSHA256 != active.ManifestSHA256 {
 		return result, errors.Join(fmt.Errorf("%w: publication abandon plan differs from active attempt", ErrIntegrity), err)
@@ -707,8 +726,13 @@ func publicationSourceGeneration(ctx context.Context, root, repoName string, sto
 		return 0, nil, "", err
 	}
 	if generation == summary.BuiltGeneration {
-		snapshot, fingerprints, fastErr := scanCurrentPublicGenerationFast(workmetrics.WithPhase(ctx, "current_public_generation"), filepath.Join(root, repoName), manifest, store)
-		if fastErr != nil || !sameGenerationManifest(manifest, snapshot.Manifest) {
+		packages, err := store.PackageFiles(ctx)
+		if err != nil {
+			return 0, nil, "", err
+		}
+		head := state.GenerationHead{Manifest: manifest, Packages: packages}
+		_, fingerprints, fastErr := scanCurrentPublicGenerationFast(workmetrics.WithPhase(ctx, "current_public_generation"), filepath.Join(root, repoName), head, store)
+		if fastErr != nil {
 			return 0, nil, "", errors.Join(fmt.Errorf("%w: publication source is not the exact target Generation", ErrIntegrity), fastErr)
 		}
 		if !store.ReadOnly() && len(fingerprints) != 0 {
@@ -722,8 +746,10 @@ func publicationSourceGeneration(ctx context.Context, root, repoName string, sto
 			return 0, nil, "", errors.Join(fmt.Errorf("%w: publication source is not the exact target Generation", ErrIntegrity), scanErr)
 		}
 	}
-	_, digest, err := state.ManifestBytes(manifest)
-	return generation, manifest, digest, err
+	// The publication plan hashes the target once. Compare it with the
+	// persisted digest, including on the no-change path.
+	info, err := store.GetGeneration(ctx, generation)
+	return generation, manifest, info.ManifestSHA256, err
 }
 
 func abandonedObjectsToInventory(objects []state.PublicationAbandonedObject) []state.PublicationInventoryObject {
@@ -1048,7 +1074,7 @@ func verifiedGenerationManifest(ctx context.Context, store *state.Store, generat
 	if err != nil {
 		return nil, err
 	}
-	_, digest, err := state.ManifestBytes(manifest)
+	digest, err := state.ManifestDigest(manifest)
 	if err != nil || digest != manifestSHA {
 		return nil, errors.Join(fmt.Errorf("%w: checkpoint Generation manifest changed", ErrIntegrity), err)
 	}
@@ -1073,13 +1099,33 @@ func verifyAppliedCheckpointInventory(ctx context.Context, backend publicationBa
 	return requireExactRemoteInventory(remote, expected)
 }
 
+// A roll-forward may already have switched some pointers. These will be
+// verified by the resumed publication, so only check unchanged pointers here.
+func verifyReboundPointers(ctx context.Context, backend publicationBackend, store *state.Store, head state.PublicationTargetHead) error {
+	active, err := store.GetActivePublicationAttempt(ctx, head.TargetIdentity)
+	if err != nil && !errors.Is(err, state.ErrNotFound) {
+		return err
+	}
+	pending := make(map[string]bool)
+	if active.CommitIntent && active.Phase != "applied" {
+		for _, view := range active.Views {
+			pending[view.PointerPath] = true
+		}
+	}
+	return verifyPublishedPointersExcept(ctx, backend, store, head.Generation, head.ManifestSHA256, pending)
+}
+
 func verifyPublishedPointers(ctx context.Context, backend publicationBackend, store *state.Store, generation state.GenerationID, manifestSHA string) error {
+	return verifyPublishedPointersExcept(ctx, backend, store, generation, manifestSHA, nil)
+}
+
+func verifyPublishedPointersExcept(ctx context.Context, backend publicationBackend, store *state.Store, generation state.GenerationID, manifestSHA string, pending map[string]bool) error {
 	manifest, err := verifiedGenerationManifest(ctx, store, generation, manifestSHA)
 	if err != nil {
 		return err
 	}
 	for _, file := range manifest {
-		if file.Phase == "pointer" {
+		if file.Phase == "pointer" && !pending[file.Path] {
 			if err := backend.VerifyPublic(ctx, file); err != nil {
 				return err
 			}

@@ -141,9 +141,10 @@ group or modules, are reported as dropped.
 
 Keep the highest RPM Epoch/Version/Release for each package name and architecture.
 By default, rebuild the flat index and then delete superseded RPM files.
-Corrupt packages, unmatched --protect names, and equal-version conflicts are
-reported as warnings and skipped safely unless --strict is set. Replacement RPMs
-are digest-verified before superseded files are deleted. Managed workspaces are
+Malformed headers, unmatched --protect names and equal-version conflicts
+produce warnings unless --strict is set. An embedded RPM checksum mismatch
+stops pruning before publication. Use --protect=-NAME for a leading dash.
+Replacements must pass digest verification before deletion. Managed workspaces are
 rejected; signed repomd.xml.asc and unsupported repomd.xml metadata are rejected
 on live runs. In mixed directories prune preserves the DEB index and reuses
 existing marker entries for DEBs still present. An all-skipped RPM scan keeps
@@ -312,10 +313,12 @@ Options:
   -h, --help            Show help
 `,
 	"dist new": `Usage:
-  sow dist new NAME --format rpm|deb [-C DIR] [-r NAME] [-T DUR | -N] [--json] [--passfile PATH]
+  sow dist new NAME --format rpm|deb [--arch ARCH]... [-C DIR] [-r NAME] [-T DUR | -N] [--json] [--passfile PATH]
 
 Options:
       --format FORMAT   Required; rpm or deb
+      --arch ARCH       Select a workspace architecture at creation, repeatable
+                        Examples include amd64 and arm64. Default is all.
   -C, --workdir DIR     Workspace discovery start directory
   -r, --repo NAME       Select a repository
   -T, --timeout DUR     Maximum lock wait; 0 waits indefinitely
@@ -349,6 +352,9 @@ Options:
 
 Arguments:
   PATH                  RPM/DEB file or directory to ingest
+
+Equivalent Debian versions for the same package and architecture in one Dist
+reject the batch before membership changes, including with --skip.
 
 Options:
   -R, --recursive       Recursively discover packages below directory inputs
@@ -471,6 +477,7 @@ Arguments:
 Options:
       --abort           Abandon a reconciled pre-commit attempt
       --rebind          Confirm mutable target endpoint/name/TTL changes and resume
+                        A changed public URL must serve published entry points.
   -C, --workdir DIR     Workspace discovery start directory
   -T, --timeout DUR     Maximum lock wait; 0 waits indefinitely
   -N, --no-wait         Fail immediately when the lock is held
@@ -529,6 +536,10 @@ Options:
 
 Arguments:
   TARGET                Optional publication target; omitting it runs local GC
+
+Local behavior:
+  Local GC preserves active publications and newly published payloads through
+  cache grace. Unchanged payloads carried forward do not restart the clock.
 
 Target behavior:
   Filesystem targets conditionally delete only after grace and absence receipts.

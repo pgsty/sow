@@ -3,11 +3,13 @@ package managed
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/pgsty/sow/internal/aptrepo"
 	"github.com/pgsty/sow/internal/v2/config"
 	"github.com/pgsty/sow/internal/v2/state"
 )
@@ -187,4 +189,42 @@ func objectCoordinates(objects []state.PackageObject) []string {
 		result[index] = objects[index].Coordinate
 	}
 	return result
+}
+
+func TestPolicyValidatesOnlyKeptDebianIdentities(t *testing.T) {
+	packages := []state.PackageObject{
+		policyDEB("a", "one", "1.00-1", "amd64"),
+		policyDEB("b", "one", "1.0-1", "amd64"),
+		policyDEB("c", "one", "2.0-1", "amd64"),
+		policyDEB("d", "one", "1.00-1", "arm64"),
+		policyDEB("e", "two", "2.0~rc1", "amd64"),
+		policyDEB("f", "two", "2.0", "amd64"),
+	}
+	dist := config.EffectiveDist{Format: "deb", Architectures: []string{"x86_64", "aarch64"}}
+	if _, err := ApplyPolicy(packages, dist); !errors.Is(err, aptrepo.ErrDuplicatePackageIdentity) {
+		t.Fatalf("accepted equivalent versions: %v", err)
+	}
+	dist.Limit = 1
+	result, err := ApplyPolicy(packages, dist)
+	if err != nil || len(result.Limited) != 3 {
+		t.Fatalf("limited=%v err=%v", objectCoordinates(result.Limited), err)
+	}
+	if got := objectCoordinates(result.Kept); !reflect.DeepEqual(got, []string{"one=1.00-1:arm64", "one=2.0-1:amd64", "two=2.0:amd64"}) {
+		t.Fatalf("kept=%v", got)
+	}
+}
+
+func BenchmarkApplyPolicyDistinct50K(b *testing.B) {
+	packages := make([]state.PackageObject, 50000)
+	for i := range packages {
+		packages[i] = policyDEB(fmt.Sprintf("%064x", i), fmt.Sprintf("pkg-%05d", i), "1.0-1", "amd64")
+	}
+	dist := config.EffectiveDist{Format: "deb", Architectures: []string{"x86_64"}, Limit: 3}
+	b.ReportAllocs()
+	for b.Loop() {
+		result, err := ApplyPolicy(packages, dist)
+		if err != nil || len(result.Kept) != len(packages) {
+			b.Fatal(err)
+		}
+	}
 }

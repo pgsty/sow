@@ -296,7 +296,7 @@ func MigrateRepositoryLayout(ctx context.Context, opts RepositoryMigrationOption
 			if err != nil {
 				return result, err
 			}
-			_, digest, err := state.ManifestBytes(binding.target)
+			digest, err := state.ManifestDigest(binding.target)
 			if err != nil || digest != journal.TargetManifestSHA256 {
 				return result, fmt.Errorf("%w: terminal migration manifest differs from planned target", ErrIntegrity)
 			}
@@ -675,7 +675,7 @@ func planC2Transition(ctx context.Context, root, repoName string, cfg config.Con
 	if err != nil {
 		return nil, err
 	}
-	_, targetDigest, err := state.ManifestBytes(target)
+	targetDigest, err := state.ManifestDigest(target)
 	if err != nil {
 		return nil, err
 	}
@@ -728,17 +728,10 @@ func validateC2MigrationSource(ctx context.Context, root, repoName string, store
 		if object.Storage != "pool" {
 			continue
 		}
-		file := state.GenerationFile{Path: object.PoolPath, Phase: "payload", Size: object.Size, SHA256: object.SHA256}
-		if err := verifyRetainedSource(ctx, repositoryRoot, file); err != nil {
-			return err
-		}
-		source, err := availableManagedPackageSource(root, repoName, object)
+		// Authenticate the exact public pool descriptor while extracting facts.
+		opened, err := openRootedRegular(repositoryRoot, filepath.FromSlash(object.PoolPath))
 		if err != nil {
-			return err
-		}
-		opened, err := source.open()
-		if err != nil {
-			return err
+			return fmt.Errorf("%w: pool payload %q: %w", ErrIntegrity, object.PoolPath, err)
 		}
 		matched, inspectErr := matchesPersistedSnapshotReader(ctx, opened.file, object)
 		closeErr := opened.CloseVerified()
@@ -1066,7 +1059,7 @@ func validateTransitionBinding(ctx context.Context, root, repoName string, cfg c
 	if err != nil {
 		return result, err
 	}
-	_, targetDigest, err := state.ManifestBytes(target)
+	targetDigest, err := state.ManifestDigest(target)
 	if err != nil || targetDigest != journal.TargetManifestSHA256 {
 		return result, fmt.Errorf("%w: complete staged target manifest differs: %v", ErrIntegrity, err)
 	}

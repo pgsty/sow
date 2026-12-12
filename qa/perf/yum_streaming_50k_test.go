@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto"
 	"encoding/base64"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
@@ -69,13 +68,9 @@ func (iterator *distinctRPMIterator) Next(ctx context.Context) (yumrepo.PackageI
 	if iterator.index == yumPerformancePackages {
 		return yumrepo.PackageInput{}, io.EOF
 	}
-	// The repository contract forbids publishing one package body more than
-	// once in a channel, and pkgid is the full RPM SHA-256. Keep the fixture
-	// compact while exercising 50,000 distinct package identities by changing
-	// a fixed-width trailer before each synchronous parser call. The production
-	// RPM reader stops after the header; the trailer is still included in the
-	// package checksum and size recorded in primary.xml.
-	binary.BigEndian.PutUint64(iterator.body[len(iterator.body)-8:], uint64(iterator.index))
+	// The legacy lead name starts at byte 10. Vary it to get distinct
+	// whole-file pkgids while preserving the signed header and payload.
+	copy(iterator.body[10:15], fmt.Sprintf("%05d", iterator.index))
 	if err := os.WriteFile(iterator.path, iterator.body, 0o600); err != nil {
 		return yumrepo.PackageInput{}, err
 	}
@@ -86,14 +81,11 @@ func (iterator *distinctRPMIterator) Next(ctx context.Context) (yumrepo.PackageI
 
 // TestYUMStreamingFiftyThousand measures the production RPM parser, XML
 // spooling, zstd compression, repomd signing, and streaming self-validation.
-// It deliberately reuses one real RPM header with checksum-distinct fixed-size
-// trailers and unique canonical basenames. This keeps the fixture small while
-// retaining 50,000 complete RPM header parses and 50,000 distinct
-// primary/filelists/other records.
+// One real RPM with distinct lead names and basenames exercises 50,000
+// full parses, checksum verifications and primary/filelists/other records.
 func TestYUMStreamingFiftyThousand(t *testing.T) {
 	rpmPath := filepath.Join(t.TempDir(), "fixture.rpm")
-	decoded := loadYUMPerformanceFixture(t)
-	fixtureBody := append(append([]byte(nil), decoded...), []byte("SOWPERF0\x00\x00\x00\x00\x00\x00\x00\x00")...)
+	fixtureBody := loadYUMPerformanceFixture(t)
 
 	now := time.Unix(1_783_800_000, 0).UTC()
 	entity, err := openpgp.NewEntity("SOW YUM performance", "", "perf@example.invalid", &packet.Config{

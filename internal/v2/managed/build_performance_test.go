@@ -1478,7 +1478,11 @@ func managedBenchmarkDEBBytesWithPayload(packageName string, payloadBytes int) (
 }
 
 func managedBenchmarkDEBBytesForArchitecture(packageName, architecture string, payloadBytes int) ([]byte, error) {
-	control := []byte(fmt.Sprintf("Package: %s\nVersion: 1.0-1\nArchitecture: %s\nMaintainer: SOW Performance <sow@example.invalid>\nSection: utils\nPriority: optional\nDescription: managed build performance fixture\n", packageName, architecture))
+	return managedDEBFixture(packageName, "1.0-1", architecture, payloadBytes)
+}
+
+func managedDEBFixture(packageName, version, architecture string, payloadBytes int) ([]byte, error) {
+	control := []byte(fmt.Sprintf("Package: %s\nVersion: %s\nArchitecture: %s\nMaintainer: SOW Performance <sow@example.invalid>\nSection: utils\nPriority: optional\nDescription: managed build performance fixture\n", packageName, version, architecture))
 	var controlTar bytes.Buffer
 	tw := tar.NewWriter(&controlTar)
 	if err := tw.WriteHeader(&tar.Header{Name: "control", Mode: 0o644, Size: int64(len(control))}); err != nil {

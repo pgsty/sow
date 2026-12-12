@@ -473,37 +473,15 @@ func verifyPruneReplacements(ctx context.Context, scan scanResult, candidates []
 		if !needed[fact.base] {
 			continue
 		}
-		file, err := os.OpenFile(fact.path, os.O_RDONLY|unix.O_NONBLOCK, 0)
-		if err != nil {
-			return nil, &Error{Kind: KindIntegrity, Op: "verify replacement RPM", Path: fact.path, Err: err}
+		identity, verified := fact.parsedRPM.VerifiedStat()
+		if !verified {
+			return nil, &Error{Kind: KindIntegrity, Op: "verify replacement RPM", Path: fact.path, Err: errors.New("RPM lacks supported header and payload digests")}
 		}
-		replacement := &pruneReplacement{path: fact.path, sha256: fact.sha256}
-		err = unix.Fstat(int(file.Fd()), &replacement.identity)
-		if err == nil && replacement.identity.Mode&unix.S_IFMT != unix.S_IFREG {
-			err = errors.New("replacement RPM must be a regular file")
-		}
-		if err == nil && fact.sourceInfo != nil {
-			openedInfo, infoErr := file.Stat()
-			if infoErr != nil {
-				err = infoErr
-			} else if !os.SameFile(fact.sourceInfo, openedInfo) || fact.sourceInfo.Size() != openedInfo.Size() || !fact.sourceInfo.ModTime().Equal(openedInfo.ModTime()) {
-				// File metadata changed between scan and verify: require exact
-				// SHA-256 equality with the indexed bytes before accepting it.
-				hash := sha256.New()
-				if _, copyErr := io.Copy(hash, &contextReader{ctx: ctx, reader: file}); copyErr != nil {
-					err = copyErr
-				} else if hex.EncodeToString(hash.Sum(nil)) != fact.sha256 {
-					err = errors.New("replacement RPM changed after scan")
-				} else if _, seekErr := file.Seek(0, io.SeekStart); seekErr != nil {
-					err = seekErr
-				}
-			}
-		}
-		if err == nil {
-			err = yumrepo.VerifyPackageDigests(ctx, file)
-		}
-		if err = errors.Join(err, file.Close()); err != nil {
-			return nil, &Error{Kind: KindIntegrity, Op: "verify replacement RPM", Path: fact.path, Err: err}
+		// The scan verified embedded digests on the same stream it indexed.
+		// Reopen the payload only if the file identity has since changed.
+		replacement := &pruneReplacement{path: fact.path, sha256: fact.sha256, identity: identity}
+		if err := replacement.verify(ctx); err != nil {
+			return nil, err
 		}
 		replacements[fact.name+"\x00"+fact.arch] = replacement
 	}

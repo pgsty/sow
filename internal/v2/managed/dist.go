@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -492,7 +493,27 @@ func NewDist(ctx context.Context, opts DistNewOptions) (result DistInfo, resultE
 		return DistInfo{}, err
 	}
 	repo := cfg.Repositories[repoName]
+	var families []string
+	for _, name := range opts.Architectures {
+		family, err := config.CanonicalArchitecture(name)
+		if err != nil {
+			return DistInfo{}, fmt.Errorf("%w: %v", ErrRejected, err)
+		}
+		if !slices.Contains(cfg.Architectures, family) || slices.Contains(families, family) {
+			return DistInfo{}, fmt.Errorf("%w: duplicate or unconfigured architecture %q", ErrRejected, name)
+		}
+		families = append(families, family)
+	}
 	if existing, exists := repo.Dists[opts.Name]; exists {
+		if len(families) > 0 {
+			current := existing.Architectures
+			if current == nil {
+				current = cfg.Architectures
+			}
+			if !sameStringSet(current, families) {
+				return DistInfo{}, fmt.Errorf("%w: dist %q already exists with different architectures", ErrRejected, opts.Name)
+			}
+		}
 		if existing.Format != opts.Format {
 			return DistInfo{}, fmt.Errorf("%w: dist %q already exists with format %s", ErrRejected, opts.Name, existing.Format)
 		}
@@ -508,7 +529,7 @@ func NewDist(ctx context.Context, opts DistNewOptions) (result DistInfo, resultE
 	if repo.Dists == nil {
 		repo.Dists = map[string]config.DistConfig{}
 	}
-	repo.Dists[opts.Name] = config.DistConfig{Format: opts.Format}
+	repo.Dists[opts.Name] = config.DistConfig{Format: opts.Format, Architectures: families}
 	cfg.Repositories[repoName] = repo
 	newData, err := config.Marshal(cfg)
 	if err != nil {
@@ -1292,16 +1313,9 @@ func validateCurrentPublicGenerationSnapshotExceptDist(ctx context.Context, root
 // inspectCurrentPublicGenerationSnapshot leaves fingerprint repairs pending so
 // a caller can finish semantic metadata validation before writing any cache.
 func inspectCurrentPublicGenerationSnapshot(ctx context.Context, root, repoName string, store *state.Store, ignoredDist string) (*publicGenerationSnapshot, []state.PackageFact, error) {
-	// Recovery is complete before ordinary writers reach this predicate.  At
-	// that point every semantic cross-table relation is part of the retained
-	// Generation contract, not merely the ledger and public bytes.  Refuse to
-	// append even a no-op audit record to corrupt state: doing so would both
-	// obscure the original defect and make later recovery reasoning ambiguous.
-	if err := store.Check(ctx); err != nil {
-		return nil, nil, fmt.Errorf("%w: current repository state is invalid: %v", ErrIntegrity, err)
-	}
-	if err := store.ValidateGenerationLedger(ctx); err != nil {
-		return nil, nil, fmt.Errorf("%w: current Generation ledger is invalid: %v", ErrIntegrity, err)
+	head, err := store.CheckedGenerationHead(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: current repository state or generation ledger is invalid: %v", ErrIntegrity, err)
 	}
 	summary, err := store.Summary(ctx)
 	if err != nil {
@@ -1318,12 +1332,8 @@ func inspectCurrentPublicGenerationSnapshot(ctx context.Context, root, repoName 
 		}
 		return snapshot, nil, nil
 	}
-	retained, err := store.GenerationManifest(ctx, summary.BuiltGeneration)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w: current Generation manifest is unavailable: %v", ErrIntegrity, err)
-	}
 	if ignoredDist == "" {
-		snapshot, fingerprints, err := scanCurrentPublicGenerationFast(workmetrics.WithPhase(ctx, "current_public_generation"), filepath.Join(root, repoName), retained, store)
+		snapshot, fingerprints, err := scanCurrentPublicGenerationFast(workmetrics.WithPhase(ctx, "current_public_generation"), filepath.Join(root, repoName), head, store)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%w: current public delivery tree cannot be validated: %v", ErrIntegrity, err)
 		}
@@ -1337,6 +1347,7 @@ func inspectCurrentPublicGenerationSnapshot(ctx context.Context, root, repoName 
 		return nil, nil, fmt.Errorf("%w: current public delivery tree cannot be scanned: %v", ErrIntegrity, err)
 	}
 	physical := snapshot.Manifest
+	retained := head.Manifest
 	if ignoredDist != "" {
 		prefix := "dists/" + ignoredDist + "/"
 		retained = filterGenerationManifestPrefix(retained, prefix)

@@ -12,13 +12,6 @@ import (
 	"github.com/pgsty/sow/internal/workmetrics"
 )
 
-type publicPayloadExpectation struct {
-	file        state.GenerationFile
-	object      state.PackageObject
-	fingerprint *state.PackageFingerprint
-	factExists  bool
-}
-
 // scanCurrentPublicGenerationFast keeps the exhaustive namespace traversal
 // and metadata hashing of ordinary writes, but accepts an immutable package
 // payload from its persisted descriptor fingerprint. A mismatch or missing
@@ -26,12 +19,9 @@ type publicPayloadExpectation struct {
 // and the fingerprint repair is returned to the caller. Callers persist those
 // repairs only after any remaining validation succeeds. Changed bytes remain
 // an integrity failure.
-func scanCurrentPublicGenerationFast(ctx context.Context, repositoryRoot string, retained []state.GenerationFile, store *state.Store) (*publicGenerationSnapshot, []state.PackageFact, error) {
+func scanCurrentPublicGenerationFast(ctx context.Context, repositoryRoot string, head state.GenerationHead, store *state.Store) (*publicGenerationSnapshot, []state.PackageFact, error) {
 	workmetrics.RecordMetadataTreeHash(ctx)
-	objects, err := store.ListPackageObjects(ctx, nil, false)
-	if err != nil {
-		return nil, nil, err
-	}
+	retained := head.Manifest
 	fingerprints, err := store.ListPackageFingerprints(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -40,36 +30,21 @@ func scanCurrentPublicGenerationFast(ctx context.Context, repositoryRoot string,
 	for _, fingerprint := range fingerprints {
 		fingerprintByDigest[fingerprint.PackageSHA256] = fingerprint
 	}
-	objectByPath := make(map[string]state.PackageObject, len(objects))
-	objectByLowerPath := make(map[string]state.PackageObject, len(objects))
-	for _, object := range objects {
-		objectByPath[object.PoolPath] = object
-		objectByLowerPath[strings.ToLower(object.PoolPath)] = object
-	}
-	expected := make(map[string]state.GenerationFile, len(retained))
-	payloads := make(map[string]publicPayloadExpectation)
+	remaining := make(map[string]state.GenerationFile, len(retained))
 	for _, file := range retained {
-		if _, duplicate := expected[file.Path]; duplicate {
+		if _, duplicate := remaining[file.Path]; duplicate {
 			return nil, nil, fmt.Errorf("%w: retained Generation repeats path %s", ErrIntegrity, file.Path)
 		}
-		expected[file.Path] = file
-		if file.Phase != "payload" {
-			continue
+		remaining[file.Path] = file
+		if file.Phase == "payload" {
+			object, exists := head.Packages[strings.ToLower(file.Path)]
+			if !exists || object.SHA256 != file.SHA256 || object.Size != file.Size {
+				return nil, nil, fmt.Errorf("%w: retained payload %s differs from PackageObject", ErrIntegrity, file.Path)
+			}
 		}
-		object, exists := objectByPath[file.Path]
-		if !exists {
-			object, exists = objectByLowerPath[strings.ToLower(file.Path)]
-		}
-		if !exists || object.SHA256 != file.SHA256 || object.Size != file.Size {
-			return nil, nil, fmt.Errorf("%w: retained payload %s differs from PackageObject", ErrIntegrity, file.Path)
-		}
-		fingerprint, factExists := fingerprintByDigest[object.SHA256]
-		payloads[file.Path] = publicPayloadExpectation{file: file, object: object, fingerprint: fingerprint.Fingerprint, factExists: factExists}
 	}
-	files := make([]state.GenerationFile, 0, len(retained))
 	identities := make(map[string]rootedRegularIdentity, len(retained))
 	authenticated := make(map[string]rootedRegularIdentity)
-	seen := make(map[string]struct{}, len(retained))
 	backfill := []state.PackageFact{}
 	err = walkRootedTree(ctx, repositoryRoot, func(relative string, file *os.File, info os.FileInfo) error {
 		if !strings.HasPrefix(relative, "pool/") && !strings.HasPrefix(relative, "dists/") {
@@ -79,25 +54,19 @@ func scanCurrentPublicGenerationFast(ctx context.Context, repositoryRoot string,
 		if phase == "" {
 			return fmt.Errorf("%w: dists contains package payload %s", ErrIntegrity, relative)
 		}
-		want, exists := expected[relative]
+		want, exists := remaining[relative]
 		if !exists || want.Phase != phase || want.Size != info.Size() {
 			return fmt.Errorf("%w: current public delivery path differs from retained Generation at %s", ErrIntegrity, relative)
 		}
-		if _, duplicate := seen[relative]; duplicate {
-			return fmt.Errorf("%w: current public delivery repeats %s", ErrIntegrity, relative)
-		}
-		seen[relative] = struct{}{}
+		delete(remaining, relative)
 		if phase == "payload" {
-			expectation, exists := payloads[relative]
-			if !exists {
-				return fmt.Errorf("%w: public payload %s has no immutable object", ErrIntegrity, relative)
-			}
+			record, factExists := fingerprintByDigest[want.SHA256]
 			identity, identityErr := snapshotRegularDescriptorIdentity(file)
 			if identityErr != nil {
 				return identityErr
 			}
 			needsHash := false
-			if fingerprint := expectation.fingerprint; fingerprint != nil {
+			if fingerprint := record.Fingerprint; fingerprint != nil {
 				contentMatch := identity.device == fingerprint.Device && identity.inode == fingerprint.Inode &&
 					identity.size == fingerprint.Size && identity.modUnixNano == fingerprint.MTimeNano
 				ctimeMatch := identity.changeUnixNano == fingerprint.CTimeNano
@@ -123,12 +92,11 @@ func scanCurrentPublicGenerationFast(ctx context.Context, repositoryRoot string,
 				}
 				identity = after
 				authenticated[relative] = identity
-				if expectation.factExists {
-					backfill = append(backfill, state.PackageFact{PackageSHA256: expectation.object.SHA256, Fingerprint: packageFingerprint(identity)})
+				if factExists {
+					backfill = append(backfill, state.PackageFact{PackageSHA256: want.SHA256, Fingerprint: packageFingerprint(identity)})
 				}
 			}
 			identities[relative] = identity
-			files = append(files, want)
 			return nil
 		}
 		identity, err := snapshotRegularDescriptorIdentity(file)
@@ -145,24 +113,20 @@ func scanCurrentPublicGenerationFast(ctx context.Context, repositoryRoot string,
 			return fmt.Errorf("%w: public metadata checksum changed at %s", ErrIntegrity, relative)
 		}
 		identities[relative] = identity
-		files = append(files, want)
 		return nil
 	}, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(seen) != len(expected) {
-		missing := make([]string, 0, len(expected)-len(seen))
-		for path := range expected {
-			if _, exists := seen[path]; !exists {
-				missing = append(missing, path)
-			}
+	if len(remaining) != 0 {
+		missing := make([]string, 0, len(remaining))
+		for path := range remaining {
+			missing = append(missing, path)
 		}
 		sort.Strings(missing)
 		return nil, nil, fmt.Errorf("%w: retained public delivery path is missing: %s", ErrIntegrity, missing[0])
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
-	return &publicGenerationSnapshot{Manifest: files, Identities: identities, AuthenticatedPayloads: authenticated}, backfill, nil
+	return &publicGenerationSnapshot{Manifest: retained, Identities: identities, AuthenticatedPayloads: authenticated}, backfill, nil
 }
 
 func packageFingerprint(identity rootedRegularIdentity) *state.PackageFingerprint {

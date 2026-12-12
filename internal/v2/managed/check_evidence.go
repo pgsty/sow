@@ -2,11 +2,8 @@ package managed
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -383,49 +380,8 @@ func inspectKnownPackageFacts(ctx context.Context, reader *os.File, source Manag
 }
 
 func authenticatePackageDescriptor(ctx context.Context, reader *os.File, object state.PackageObject) (string, string, error) {
-	neutralOffset := int64(-1)
-	if object.Format == "rpm" {
-		var err error
-		neutralOffset, err = yumrepo.RPMSignatureNeutralOffset(ctx, reader)
-		if err != nil {
-			return "", "", err
-		}
-	}
-	if _, err := reader.Seek(0, io.SeekStart); err != nil {
-		return "", "", err
-	}
-	fullHash := sha256.New()
-	neutralHash := sha256.New()
-	buffer := make([]byte, 128<<10)
-	position, total := int64(0), int64(0)
-	for {
-		n, err := (&managedContextReader{ctx: ctx, reader: reader}).Read(buffer)
-		if n > 0 {
-			chunk := buffer[:n]
-			_, _ = fullHash.Write(chunk)
-			if neutralOffset >= 0 && position+int64(n) > neutralOffset {
-				start := max(int64(0), neutralOffset-position)
-				_, _ = neutralHash.Write(chunk[start:])
-			}
-			position += int64(n)
-			total += int64(n)
-		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return "", "", err
-		}
-	}
-	workmetrics.RecordFullPackageRead(workmetrics.WithPhase(ctx, "check_authenticity"), total)
-	if total != object.Size {
-		return "", "", fmt.Errorf("read %d bytes, want %d", total, object.Size)
-	}
-	neutral := ""
-	if neutralOffset >= 0 {
-		neutral = hex.EncodeToString(neutralHash.Sum(nil))
-	}
-	return hex.EncodeToString(fullHash.Sum(nil)), neutral, nil
+	digests, err := readInputContent(workmetrics.WithPhase(ctx, "check_authenticity"), reader, object.Size, object.Format == "rpm")
+	return digests.SHA256, digests.RPM.NeutralSHA256, err
 }
 
 func (registry *payloadEvidenceRegistry) verifyRetainedReference(ctx context.Context, root string, file state.GenerationFile) error {

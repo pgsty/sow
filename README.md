@@ -82,8 +82,11 @@ Signing and recovery commands share this interface; check `sow help COMMAND` in
 your installed binary and see
 [password files](https://sow.pgsty.com/docs/reference/config/#passfile) for the full contract.
 
-Flat `create` and `prune` skip unreadable or invalid packages and source RPMs
-by default. A format whose candidates all fail keeps its previous index.
+Flat `create` and `prune` skip unreadable packages, malformed headers and source RPMs
+by default. SOW checks the RPM source flag even when a file has been renamed.
+It verifies embedded checksums while reading the package. A checksum mismatch
+excludes the package from `create` and stops `prune` before deletion.
+A format whose candidates all fail keeps its previous index.
 `create --strict` rejects bad inputs and conflicting coordinates before writing.
 Human output reports warnings on stderr. Successful `--json` commands include
 warnings and skipped paths in the stdout envelope and leave stderr empty.
@@ -121,7 +124,8 @@ sow prune ./packages --protect age_18 --protect age_18-llvmjit
 ```
 
 Prune keeps the highest Epoch/Version/Release per package name and architecture.
-`--protect` keeps every version of an exact package name.
+`--protect` keeps every version of an exact package name. Use
+`--protect=-NAME` for names starting with a dash.
 A missing protection name produces a warning. Equal-version RPMs with different
 contents keep their whole name/architecture group. `--strict` makes these conflicts,
 unmatched protection names, and bad inputs fail before publication. Prune verifies
@@ -173,13 +177,32 @@ sow changes --workdir ./lab --repo local
 sow log --workdir ./lab --repo local
 ```
 
+`sow dist new` inherits all workspace architectures by default. Specify
+`--arch amd64` to create only the x86_64 view, or repeat `--arch` for a subset.
+Choose the subset at creation time. A built architecture cannot be removed
+by editing `sow.yml`, even if the distribution has no packages.
+
 `sow add` and `sow rm` converge the selected Dist to a new Built Generation by default.
+If the selected packages would include two equivalent Debian versions for the
+same name and architecture (for example `1.0-1` and `1.00-1`), SOW rejects the
+batch before changing membership. This also applies with `--skip`.
+Ordinary writes verify the generation chain and the latest manifest change.
+Run `sow check` to audit every retained manifest and change set.
+
 Configure a `filesystem` or `r2` target in `sow.yml`, then `sow publish TARGET` uploads the
 change set, `sow gc` collects unreachable local payloads, and `sow gc TARGET` runs target
 maintenance (filesystem targets delete expired candidates conditionally; R2 targets default
 to report-only and accept `--delete` for opt-in conditional deletion). `sow help COMMAND` is the
 authoritative CLI reference shipped with the binary; machine consumers can rely on the
 closed `--json` envelopes and the documented exit-code contract.
+
+Changing a target's public URL with `publish --rebind` checks the published
+entry points at the new URL. A failed check on an unchanged generation keeps
+the prior binding. For local GC, a newly published package is protected for
+the target's cache grace period. Carrying it forward unchanged does not renew
+that period. Expired local copies can be collected even after the target is
+removed from the configuration. Remote cleanup still requires `sow gc TARGET`
+and follows the target's own grace and deletion rules.
 
 New publication grace records use the target's `max_cache_ttl`. Review any existing
 `max_cache_ttl: 0s` before upgrading. With zero TTL, superseded objects may be eligible

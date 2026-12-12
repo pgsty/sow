@@ -34,29 +34,30 @@ type GlobalOptions struct {
 }
 
 type Invocation struct {
-	Command     string
-	Subcommand  string
-	Positionals []string
-	Global      GlobalOptions
-	Help        bool
-	Version     bool
-	Jobs        int
-	Pigsty      bool
-	SignWith    string
-	Overwrite   bool
-	All         bool
-	Force       bool
-	Format      string
-	Recursive   bool
-	Skip        bool
-	Check       bool
-	Hardlink    bool
-	Abort       bool
-	Rebind      bool
-	Delete      bool
-	DryRun      bool
-	Strict      bool
-	Protect     []string
+	Command       string
+	Subcommand    string
+	Positionals   []string
+	Global        GlobalOptions
+	Help          bool
+	Version       bool
+	Jobs          int
+	Pigsty        bool
+	SignWith      string
+	Overwrite     bool
+	All           bool
+	Force         bool
+	Format        string
+	Architectures []string
+	Recursive     bool
+	Skip          bool
+	Check         bool
+	Hardlink      bool
+	Abort         bool
+	Rebind        bool
+	Delete        bool
+	DryRun        bool
+	Strict        bool
+	Protect       []string
 
 	MetadataTimestamp int64
 }
@@ -360,7 +361,7 @@ func extractGlobal(args []string) ([]string, GlobalOptions, bool, bool, error) {
 				}
 				out.Timeout, out.timeoutSet = duration, true
 			}
-		case "--protect", "-j", "--jobs", "--metadata-timestamp", "-S", "--sign-with", "--format":
+		case "--protect", "-j", "--jobs", "--metadata-timestamp", "-S", "--sign-with", "--format", "--arch":
 			remaining = append(remaining, token)
 			if !hasInline && i+1 < len(args) {
 				i++
@@ -414,7 +415,7 @@ func parseLocal(args []string, spec commandSpec, inv *Invocation) ([]string, err
 			if err != nil {
 				return nil, err
 			}
-			if value == "" || strings.ContainsAny(value, "/*?[]\\\x00\r\n\t ") {
+			if value == "" || (!hasInline && strings.HasPrefix(value, "-")) || strings.ContainsAny(value, "/*?[]\\\x00\r\n\t ") {
 				return nil, usageError("--protect requires an exact RPM package name")
 			}
 			i = next
@@ -497,6 +498,16 @@ func parseLocal(args []string, spec commandSpec, inv *Invocation) ([]string, err
 				return nil, err
 			}
 			inv.Force = val
+		case "--arch":
+			if !spec.format {
+				return nil, usageError("option --arch is not allowed")
+			}
+			value, next, err := optionValue(args, i, name, inline, hasInline)
+			if err != nil || value == "" || strings.HasPrefix(value, "-") {
+				return nil, usageError("--arch requires a CPU architecture")
+			}
+			i = next
+			inv.Architectures = append(inv.Architectures, value)
 		case "--format":
 			if !spec.format {
 				return nil, usageError("option --format is not allowed")

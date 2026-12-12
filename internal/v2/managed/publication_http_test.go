@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pgsty/sow/internal/v2/state"
@@ -87,26 +89,39 @@ func TestHTTPPublicationVerifierBoundsTransientOversizeAndSlowBodies(t *testing.
 	})
 
 	t.Run("slow progressive body has no total request timeout", func(t *testing.T) {
-		body := []byte("slow-progress")
-		digest := sha256.Sum256(body)
-		server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
-			flusher := response.(http.Flusher)
-			for _, value := range body {
-				_, _ = response.Write([]byte{value})
-				flusher.Flush()
-				time.Sleep(5 * time.Millisecond)
+		// Exercise the real verifier and its idle monitor on a virtual clock.
+		// A busy scheduler must not turn a 5 ms write interval into a timeout.
+		synctest.Test(t, func(t *testing.T) {
+			body := []byte("slow-progress")
+			digest := sha256.Sum256(body)
+			base, _ := url.Parse("https://repo.example.test/")
+			client := newPublicVerificationClient(base)
+			if client.Timeout != 0 {
+				t.Fatalf("public client has total timeout %s", client.Timeout)
 			}
-		}))
-		defer server.Close()
-		base, _ := url.Parse(server.URL + "/")
-		verifier := httpPublicationVerifier{client: newPublicVerificationClient(base), base: base, readIdleTimeout: 20 * time.Millisecond}
-		expected := state.GenerationFile{Path: "pool/p/package.rpm", Phase: "payload", Size: int64(len(body)), SHA256: hex.EncodeToString(digest[:])}
-		if err := verifier.Verify(context.Background(), expected); err != nil {
-			t.Fatal(err)
-		}
-		if verifier.client.Timeout != 0 {
-			t.Fatalf("public client has total timeout %s", verifier.client.Timeout)
-		}
+			client.Transport = managedRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				reader, writer := io.Pipe()
+				go func() {
+					defer writer.Close()
+					for _, value := range body {
+						time.Sleep(5 * time.Millisecond)
+						if _, err := writer.Write([]byte{value}); err != nil {
+							return
+						}
+					}
+				}()
+				return &http.Response{StatusCode: http.StatusOK, Request: req, Body: reader, ContentLength: int64(len(body))}, nil
+			})
+			verifier := httpPublicationVerifier{client: client, base: base, readIdleTimeout: 20 * time.Millisecond}
+			expected := state.GenerationFile{Path: "pool/p/package.rpm", Phase: "payload", Size: int64(len(body)), SHA256: hex.EncodeToString(digest[:])}
+			start := time.Now()
+			if err := verifier.Verify(context.Background(), expected); err != nil {
+				t.Fatal(err)
+			}
+			if time.Since(start) <= verifier.readIdleTimeout {
+				t.Fatal("stream did not cross the idle deadline")
+			}
+		})
 	})
 }
 

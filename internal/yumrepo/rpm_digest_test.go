@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/pgsty/sow/internal/workmetrics"
 )
 
 func TestVerifyPackageDigestsRealRPMs(t *testing.T) {
@@ -52,9 +54,8 @@ func TestVerifyPackageDigestsSupportsRPMv6(t *testing.T) {
 	if !errors.Is(err, ErrInvalidPackage) || !strings.Contains(err.Error(), "SHA-256 payload digest mismatch") {
 		t.Fatalf("v6 mismatched digest error=%v", err)
 	}
-	// InspectFlatPackage succeeds cleanly on RPM v6 packages without PAYLOADSHA256ALGO.
-	if _, info, err := InspectFlatPackage(context.Background(), PackageInput{Path: path}); err != nil || info.Name != "v6" {
-		t.Fatalf("InspectFlatPackage on RPM v6 failed: info=%+v err=%v", info, err)
+	if _, _, err := InspectFlatPackage(context.Background(), PackageInput{Path: path}); !errors.Is(err, ErrRPMChecksum) {
+		t.Fatalf("flat scan accepted mismatched SHA-256: %v", err)
 	}
 	// Real RPM with lead version bumped to 6 and tag 5093 omitted (RPM v6 format)
 	// passes full VerifyPackageDigests cleanly.
@@ -129,4 +130,40 @@ func withoutSignatureDigestTags(data []byte, tags ...uint32) []byte {
 		}
 	}
 	return result
+}
+
+func TestReadManagedRPMStreamsCopyAndAllIdentitiesOnce(t *testing.T) {
+	raw := readPGDGRPMFixture(t)
+	expected, err := RPMSignatureNeutralDigest(context.Background(), bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, collector := workmetrics.Ensure(context.Background())
+	var dst bytes.Buffer
+	probe, err := ProbeRPM(ctx, bytes.NewBuffer(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := probe.ReadContent(ctx, &dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, info, err := content.ManagedFacts("renamed.rpm")
+	if err != nil || !bytes.Equal(dst.Bytes(), raw) || info.Size != int64(len(raw)) || info.SHA256 != content.SHA256 || expected != content.NeutralSHA256 {
+		t.Fatalf("copied=%d info=%+v err=%v", dst.Len(), info, err)
+	}
+	if got := collector.Snapshot(); got.FullPackageReads != 1 || got.PayloadBytesRead != info.Size {
+		t.Fatalf("unexpected I/O: %+v", got)
+	}
+	damaged := bytes.Clone(raw)
+	damaged[len(damaged)-1] ^= 1
+	for _, bad := range [][]byte{damaged, raw[:len(raw)-1]} {
+		probe, err := ProbeRPM(ctx, bytes.NewBuffer(bad))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := probe.ReadContent(ctx, nil); !errors.Is(err, ErrRPMChecksum) {
+			t.Fatalf("damaged input: %v", err)
+		}
+	}
 }

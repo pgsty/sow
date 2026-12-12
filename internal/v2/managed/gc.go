@@ -11,8 +11,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/pgsty/sow/internal/v2/state"
+	"github.com/pgsty/sow/internal/workmetrics"
 	"golang.org/x/sys/unix"
 )
 
@@ -25,8 +27,8 @@ const (
 )
 
 // LocalGCPublicationRootProvider attests a complete exact root set against one
-// state-backed publication evidence identity. Nil is legal only when SQLite
-// contains no target/attempt/checkpoint/grace/report evidence.
+// state-backed publication evidence identity. Without an external provider
+// local GC only needs the current recovery and grace roots.
 type LocalGCPublicationRootProvider interface {
 	LocalGCPayloadRoots(context.Context, LocalGCPublicationRootQuery) (LocalGCPublicationRootAttestation, error)
 }
@@ -125,8 +127,15 @@ func LocalGC(ctx context.Context, opts LocalGCOptions) (result LocalGCResult, re
 	if err := recoverDistOperations(ctx, ws.Root, repoName, store); err != nil {
 		return result, err
 	}
-	snapshot, err := validateCurrentPublicGenerationSnapshot(ctx, ws.Root, repoName, store)
+	inventory, err := store.LocalGCInventory(ctx)
 	if err != nil {
+		return result, fmt.Errorf("%w: local GC inventory: %v", ErrIntegrity, err)
+	}
+	snapshot, fingerprints, err := scanCurrentPublicGenerationFast(workmetrics.WithPhase(ctx, "current_public_generation"), filepath.Join(ws.Root, repoName), inventory.Head, store)
+	if err != nil {
+		return result, fmt.Errorf("%w: current public delivery tree cannot be validated: %v", ErrIntegrity, err)
+	}
+	if err := store.UpdatePackageFingerprints(ctx, fingerprints); err != nil {
 		return result, err
 	}
 	evidence, err := payloadEvidenceForAuthenticatedSnapshot(snapshot)
@@ -142,43 +151,47 @@ func LocalGC(ctx context.Context, opts LocalGCOptions) (result LocalGCResult, re
 	if err := requireLocalGCPrivateRootsSettled(ws.Root, repoName); err != nil {
 		return result, err
 	}
-	inventory, err := store.LocalGCInventory(ctx)
-	if err != nil {
-		return result, fmt.Errorf("%w: local GC inventory: %v", ErrIntegrity, err)
-	}
 	result.BaseGeneration, result.Generation = inventory.Generation, inventory.Generation
-
-	allObjects, err := store.ListPackageObjects(ctx, nil, false)
-	if err != nil {
-		return result, err
-	}
-	objectByPath := make(map[string]state.PackageObject, len(allObjects))
-	for _, object := range allObjects {
-		if _, duplicate := objectByPath[object.PoolPath]; duplicate || object.Storage != "pool" {
-			return result, fmt.Errorf("%w: package object inventory is not a unique physical Pool map", ErrIntegrity)
-		}
-		objectByPath[object.PoolPath] = object
-	}
+	objectByPath := inventory.Head.Packages
 	protected, err := verifiedRetainedPayloadRootsLocked(ctx, ws.Root, repoName, inventory.RepositoryID, objectByPath, evidence)
 	if err != nil {
 		return result, err
 	}
-	requirement, err := store.PublicationRootRequirement(ctx)
+	// Retained snapshots are always verified above, even for a noop.
+	// Publication evidence can only reduce a nonempty candidate set.
+	if len(inventory.Candidates) == 0 {
+		result.Noop = true
+		return result, nil
+	}
+	var requirement state.PublicationRootRequirement
+	if opts.PublicationRoots == nil {
+		// A legacy pool directory can have different on-disk capitalization.
+		// Publication indexes use the exact paths from the built manifest.
+		candidates := make(map[string]struct{}, len(inventory.Candidates))
+		for _, object := range inventory.Candidates {
+			candidates[object.SHA256] = struct{}{}
+		}
+		paths := make([]string, 0, len(candidates))
+		for _, file := range snapshot.Manifest {
+			if _, ok := candidates[file.SHA256]; ok && file.Phase == "payload" {
+				paths = append(paths, file.Path)
+			}
+		}
+		requirement, err = store.LocalPublicationRoots(ctx, time.Now().UTC(), paths)
+	} else {
+		requirement, err = store.PublicationRootRequirement(ctx)
+	}
 	if err != nil {
 		return result, fmt.Errorf("%w: publication root requirement: %v", ErrIntegrity, err)
 	}
 	if !requirement.StateComplete {
 		return result, fmt.Errorf("%w: state-backed publication root attestation is incomplete", ErrIntegrity)
 	}
-	// The state attestor is always present and is sufficient for binding-only
-	// evidence. Nonterminal attempts root their source Generation; unresolved
-	// applied/grace checkpoints additionally root their observed payload inventory.
-	// An observed inventory root with no local Package Object is remote-only:
-	// it was collected after its earlier checkpoints left grace and there is
-	// nothing local to protect. Generation roots and drifted bytes stay fatal.
+	// Inventory can include remote-only payloads already collected locally.
+	// Write-active source generations must still be available in full.
 	stateRoots := make([]state.GenerationFile, 0, len(requirement.MinimumRoots))
 	for _, root := range requirement.MinimumRoots {
-		if _, local := objectByPath[root.Path]; !local {
+		if _, local := objectByPath[strings.ToLower(root.Path)]; !local {
 			if _, generationRoot := requirement.GenerationRootPaths[root.Path]; !generationRoot {
 				continue
 			}
@@ -209,7 +222,7 @@ func LocalGC(ctx context.Context, opts LocalGCOptions) (result LocalGCResult, re
 		}
 		attestedRoots := make([]state.GenerationFile, 0, len(attestation.Roots))
 		for _, root := range attestation.Roots {
-			if _, local := objectByPath[root.Path]; !local {
+			if _, local := objectByPath[strings.ToLower(root.Path)]; !local {
 				if minRoot, isMin := minRootByPath[root.Path]; isMin && minRoot == root {
 					if _, generationRoot := requirement.GenerationRootPaths[root.Path]; !generationRoot {
 						continue
@@ -232,10 +245,7 @@ func LocalGC(ctx context.Context, opts LocalGCOptions) (result LocalGCResult, re
 		result.Noop = true
 		return result, nil
 	}
-	baseManifest, err := store.GenerationManifest(ctx, inventory.Generation)
-	if err != nil {
-		return result, err
-	}
+	baseManifest := snapshot.Manifest
 	currentGeneration := inventory.Generation
 	remaining := candidates
 	for len(remaining) > 0 {
@@ -295,6 +305,9 @@ func LocalGC(ctx context.Context, opts LocalGCOptions) (result LocalGCResult, re
 		if err := store.SetOperationState(ctx, plan.OperationID, state.OperationStaged, ""); err != nil || ctx.Err() != nil {
 			return result, errors.Join(err, ctx.Err())
 		}
+		// Recovery reconstructs the target from the compact journal. A live
+		// run already has it, and finalization verifies the same subtraction.
+		plan.Manifest = nextManifest
 		committed, err := applyLocalGCPlan(ctx, ws.Root, repoName, store, plan, opts.Fault, evidence)
 		if committed {
 			batchResult := localGCResult(plan)
@@ -323,8 +336,8 @@ func buildLocalGCPlan(repoName string, inventory state.LocalGCInventory, candida
 	if err != nil {
 		return localGCPlan{}, nil, nil, err
 	}
-	baseBytes, baseSHA, err := state.ManifestBytes(base)
-	if err != nil || len(baseBytes) == 0 {
+	baseSHA, err := state.ManifestDigest(base)
+	if err != nil || len(base) == 0 {
 		return localGCPlan{}, nil, nil, errors.Join(errors.New("local GC has no canonical base manifest"), err)
 	}
 	target, removals, err := state.SubtractLocalGCObjects(base, candidates)
@@ -341,7 +354,7 @@ func buildLocalGCPlan(repoName string, inventory state.LocalGCInventory, candida
 		entries = append(entries, entry)
 		objects = append(objects, removal.Object)
 	}
-	_, targetSHA, err := state.ManifestBytes(target)
+	targetSHA, err := state.ManifestDigest(target)
 	if err != nil {
 		return localGCPlan{}, nil, nil, err
 	}
@@ -391,7 +404,7 @@ func validateLocalGCPlan(plan localGCPlan) error {
 		return errors.New("invalid local GC plan Generation sequence")
 	}
 	if len(plan.Manifest) != 0 {
-		_, targetSHA, err := state.ManifestBytes(plan.Manifest)
+		targetSHA, err := state.ManifestDigest(plan.Manifest)
 		if err != nil || targetSHA != plan.ManifestSHA256 {
 			return errors.Join(errors.New("local GC target manifest differs from plan"), err)
 		}
@@ -468,7 +481,7 @@ func applyLocalGCPlan(ctx context.Context, root, repoName string, store *state.S
 		if baseErr != nil {
 			return false, baseErr
 		}
-		_, baseSHA, shaErr := state.ManifestBytes(baseManifest)
+		baseSHA, shaErr := state.ManifestDigest(baseManifest)
 		if shaErr != nil || baseSHA != plan.BaseManifestSHA256 {
 			return false, errors.Join(fmt.Errorf("%w: local GC base manifest differs from plan", ErrIntegrity), shaErr)
 		}
@@ -476,7 +489,7 @@ func applyLocalGCPlan(ctx context.Context, root, repoName string, store *state.S
 		if subErr != nil {
 			return false, fmt.Errorf("%w: %v", ErrIntegrity, subErr)
 		}
-		_, targetSHA, targetSHAErr := state.ManifestBytes(subtracted)
+		targetSHA, targetSHAErr := state.ManifestDigest(subtracted)
 		if targetSHAErr != nil || targetSHA != plan.ManifestSHA256 {
 			return false, errors.Join(fmt.Errorf("%w: local GC target manifest differs from plan", ErrIntegrity), targetSHAErr)
 		}
@@ -686,8 +699,8 @@ func validateLocalGCRecoveryInventory(ctx context.Context, root, repoName string
 	return err
 }
 
-func verifiedRetainedPayloadRootsLocked(ctx context.Context, root, repoName, repositoryID string, objects map[string]state.PackageObject, evidence *payloadEvidenceRegistry) (map[string]state.GenerationFile, error) {
-	protected := map[string]state.GenerationFile{}
+func verifiedRetainedPayloadRootsLocked(ctx context.Context, root, repoName, repositoryID string, objects state.PackageFiles, evidence *payloadEvidenceRegistry) (map[string]struct{}, error) {
+	protected := map[string]struct{}{}
 	entries, err := listRootedDirectory(filepath.Join(root, ".sow", repoName, "retained"))
 	if err != nil {
 		return nil, fmt.Errorf("%w: retained inventory is unavailable: %v", ErrIntegrity, err)
@@ -715,19 +728,16 @@ func verifiedRetainedPayloadRootsLocked(ctx context.Context, root, repoName, rep
 	return protected, nil
 }
 
-func mergeLocalGCPayloadRoots(protected map[string]state.GenerationFile, roots []state.GenerationFile, objects map[string]state.PackageObject, source string) error {
+func mergeLocalGCPayloadRoots(protected map[string]struct{}, roots []state.GenerationFile, objects state.PackageFiles, source string) error {
 	for _, file := range roots {
 		if file.Phase != "payload" {
 			continue
 		}
-		object, exists := objects[file.Path]
+		object, exists := objects[strings.ToLower(file.Path)]
 		if !exists || object.Size != file.Size || object.SHA256 != file.SHA256 {
 			return fmt.Errorf("%w: %s payload root %q is unknown or drifted", ErrIntegrity, source, file.Path)
 		}
-		if prior, duplicate := protected[file.Path]; duplicate && prior != file {
-			return fmt.Errorf("%w: conflicting payload roots for %q", ErrIntegrity, file.Path)
-		}
-		protected[file.Path] = file
+		protected[object.Path] = struct{}{}
 	}
 	return nil
 }

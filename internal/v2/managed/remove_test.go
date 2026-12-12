@@ -445,18 +445,7 @@ func TestRemoveCheckIncludesPendingPayloadPromotion(t *testing.T) {
 	if err != nil || len(first.Items) != 1 {
 		t.Fatalf("first add=%#v err=%v", first, err)
 	}
-	body, err := os.ReadFile(firstRPM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	updated := bytes.ReplaceAll(body, []byte("20PGDG"), []byte("21PGDG"))
-	if bytes.Equal(updated, body) {
-		t.Fatal("RPM fixture release marker was absent")
-	}
-	secondRPM := filepath.Join(root, "inputs", "package2.rpm")
-	if err := os.WriteFile(secondRPM, updated, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	secondRPM := secondManagedRPM(t)
 	second, err := Add(ctx, AddOptions{
 		WorkspaceOptions: options, Repository: "repo", Dists: []string{"el9"}, Paths: []string{secondRPM}, Skip: true, Jobs: 1,
 	})
@@ -671,18 +660,7 @@ func TestConvergingNoopMutationsNormalizePublicModes(t *testing.T) {
 				}
 				generation, dirty = result.Generation, result.Dirty
 			} else {
-				body, err := os.ReadFile(firstRPM)
-				if err != nil {
-					t.Fatal(err)
-				}
-				updated := bytes.ReplaceAll(body, []byte("20PGDG"), []byte("21PGDG"))
-				if bytes.Equal(updated, body) {
-					t.Fatal("RPM fixture release marker was absent")
-				}
-				secondRPM := filepath.Join(root, "inputs", "package2.rpm")
-				if err := os.WriteFile(secondRPM, updated, 0o600); err != nil {
-					t.Fatal(err)
-				}
+				secondRPM := secondManagedRPM(t)
 				second, err := Add(ctx, AddOptions{
 					WorkspaceOptions: options, Repository: "repo", Dists: []string{"el9"}, Paths: []string{secondRPM}, Skip: true, Jobs: 1,
 				})

@@ -3,6 +3,7 @@ package managed
 import (
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/pgsty/sow/internal/v2/config"
 	"github.com/pgsty/sow/internal/v2/state"
 	"github.com/pgsty/sow/internal/yumrepo"
+	debversion "pault.ag/go/debian/version"
 )
 
 type PolicyResult struct {
@@ -46,7 +48,8 @@ func ApplyPolicy(packages []state.PackageObject, dist config.EffectiveDist) (Pol
 	for _, architecture := range dist.Architectures {
 		allowedArch[architecture] = struct{}{}
 	}
-	unique := make(map[string]state.PackageObject, len(packages))
+	unique := make(map[string]int, len(packages))
+	ordered := make([]state.PackageObject, 0, len(packages))
 	for _, object := range packages {
 		if object.Format != dist.Format {
 			continue
@@ -57,22 +60,19 @@ func ApplyPolicy(packages []state.PackageObject, dist config.EffectiveDist) (Pol
 			}
 		}
 		if previous, duplicate := unique[object.SHA256]; duplicate {
-			if !samePolicyObject(previous, object) {
+			if !samePolicyObject(ordered[previous], object) {
 				return PolicyResult{}, fmt.Errorf("managed: sha256 %s has conflicting policy facts", object.SHA256)
 			}
 			continue
 		}
 		object.Kind = ClassifyPackageKind(object.Format, object.Name)
-		unique[object.SHA256] = object
-	}
-	ordered := make([]state.PackageObject, 0, len(unique))
-	for _, object := range unique {
+		unique[object.SHA256] = len(ordered)
 		ordered = append(ordered, object)
 	}
 	sortPolicyObjects(ordered)
 
 	result := PolicyResult{}
-	eligible := make([]state.PackageObject, 0, len(ordered))
+	eligible := ordered[:0]
 	for _, object := range ordered {
 		matched, err := excludedByPolicy(object, dist.Exclude)
 		if err != nil {
@@ -84,48 +84,103 @@ func ApplyPolicy(packages []state.PackageObject, dist config.EffectiveDist) (Pol
 		}
 		eligible = append(eligible, object)
 	}
-	if dist.Limit == 0 {
-		result.Kept = eligible
-		return result, nil
-	}
-
-	groups := make(map[string][]state.PackageObject)
-	groupNames := []string{}
-	for _, object := range eligible {
-		key := object.Name + "\x00" + object.CanonicalArch
-		if _, exists := groups[key]; !exists {
-			groupNames = append(groupNames, key)
+	// The remaining objects are still ordered by name and architecture.
+	// Reuse one scratch slice for version ranking and DEB identity checks.
+	result.Kept = eligible[:0]
+	var ranked []policyVersion
+	var limited []bool
+	for len(eligible) > 0 {
+		end := 1
+		for end < len(eligible) && eligible[end].Name == eligible[0].Name && eligible[end].CanonicalArch == eligible[0].CanonicalArch {
+			end++
 		}
-		groups[key] = append(groups[key], object)
-	}
-	sort.Strings(groupNames)
-	for _, key := range groupNames {
-		group := groups[key]
-		for _, object := range group {
-			if _, err := comparePolicyVersion(object, object); err != nil {
-				return PolicyResult{}, err
+		group := eligible[:end]
+		eligible = eligible[end:]
+		cut := len(group)
+		if dist.Limit > 0 && dist.Limit < cut {
+			cut = dist.Limit
+		}
+		if cut == len(group) && (dist.Format != "deb" || len(group) == 1) {
+			result.Kept = append(result.Kept, group...)
+			continue
+		}
+		var err error
+		ranked, err = rankPolicyGroup(group, cut, ranked)
+		if err != nil {
+			return PolicyResult{}, err
+		}
+		if cut == len(group) {
+			result.Kept = append(result.Kept, group...)
+			continue
+		}
+		// Compact in the original order without sorting the repository again.
+		limited = append(limited[:0], make([]bool, len(group))...)
+		for _, v := range ranked[cut:] {
+			limited[v.index] = true
+		}
+		for i := range group {
+			if limited[i] {
+				result.Limited = append(result.Limited, group[i])
+			} else {
+				result.Kept = append(result.Kept, group[i])
 			}
 		}
-		sort.SliceStable(group, func(i, j int) bool {
-			comparison, _ := comparePolicyVersion(group[i], group[j])
-			if comparison != 0 {
-				return comparison > 0
-			}
-			return group[i].SHA256 < group[j].SHA256
-		})
-		cut := dist.Limit
-		if cut > len(group) {
-			cut = len(group)
-		}
-		result.Kept = append(result.Kept, group[:cut]...)
-		result.Limited = append(result.Limited, group[cut:]...)
 	}
-	sortPolicyObjects(result.Kept)
-	sortPolicyObjects(result.Limited)
 	return result, nil
 }
 
+type policyVersion struct {
+	index int
+	epoch int64
+	deb   debversion.Version
+}
+
+// Parse each native version once. Only versions retained in the same APT
+// index must be distinct under Debian's semantic comparison.
+func rankPolicyGroup(group []state.PackageObject, cut int, ranked []policyVersion) ([]policyVersion, error) {
+	deb := group[0].Format == "deb"
+	ranked = ranked[:0]
+	for i := range group {
+		entry := policyVersion{index: i}
+		var err error
+		if deb {
+			entry.deb, err = debversion.Parse(group[i].Version)
+		} else {
+			entry.epoch, err = strconv.ParseInt(group[i].Epoch, 10, 64)
+		}
+		if err != nil || entry.epoch < 0 {
+			return nil, fmt.Errorf("%w: invalid version for %s", ErrRejected, group[i].Coordinate)
+		}
+		ranked = append(ranked, entry)
+	}
+	slices.SortFunc(ranked, func(a, b policyVersion) int {
+		left, right := &group[a.index], &group[b.index]
+		var cmp int
+		if deb {
+			cmp = debversion.Compare(a.deb, b.deb)
+		} else {
+			cmp = yumrepo.CompareEVR(a.epoch, left.Version, left.Release, b.epoch, right.Version, right.Release)
+		}
+		if cmp != 0 {
+			return -cmp
+		}
+		return strings.Compare(left.SHA256, right.SHA256)
+	})
+	if deb {
+		for i := 1; i < cut; i++ {
+			if debversion.Compare(ranked[i-1].deb, ranked[i].deb) == 0 {
+				a, b := &group[ranked[i-1].index], &group[ranked[i].index]
+				return nil, fmt.Errorf("%w: %w: %s:%s has equivalent versions %s and %s", ErrRejected, aptrepo.ErrDuplicatePackageIdentity, a.Name, a.Architecture, a.Version, b.Version)
+			}
+		}
+	}
+	return ranked, nil
+}
+
 func excludedByPolicy(object state.PackageObject, rules []config.ExcludeRule) (bool, error) {
+	if len(rules) == 0 {
+		return false, nil
+	}
 	values := map[string]string{
 		"name": object.Name, "source": object.Source, "arch": object.CanonicalArch,
 		"kind": object.Kind, "format": object.Format,
@@ -160,30 +215,8 @@ func excludedByPolicy(object state.PackageObject, rules []config.ExcludeRule) (b
 	return false, nil
 }
 
-func comparePolicyVersion(left, right state.PackageObject) (int, error) {
-	if left.Format != right.Format {
-		return strings.Compare(left.Format, right.Format), nil
-	}
-	switch left.Format {
-	case "rpm":
-		leftEpoch, err := strconv.ParseInt(left.Epoch, 10, 64)
-		if err != nil || leftEpoch < 0 {
-			return 0, fmt.Errorf("managed: invalid RPM epoch %q for %s", left.Epoch, left.Coordinate)
-		}
-		rightEpoch, err := strconv.ParseInt(right.Epoch, 10, 64)
-		if err != nil || rightEpoch < 0 {
-			return 0, fmt.Errorf("managed: invalid RPM epoch %q for %s", right.Epoch, right.Coordinate)
-		}
-		return yumrepo.CompareEVR(leftEpoch, left.Version, left.Release, rightEpoch, right.Version, right.Release), nil
-	case "deb":
-		return aptrepo.CompareVersions(left.Version, right.Version)
-	default:
-		return 0, fmt.Errorf("managed: unsupported package format %q", left.Format)
-	}
-}
-
 func sortPolicyObjects(objects []state.PackageObject) {
-	sort.SliceStable(objects, func(i, j int) bool {
+	sort.Slice(objects, func(i, j int) bool {
 		if objects[i].Format != objects[j].Format {
 			return objects[i].Format < objects[j].Format
 		}

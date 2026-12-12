@@ -261,7 +261,7 @@ func executeManaged(ctx context.Context, inv Invocation) (managedOutput, error) 
 		if invocationCommand(inv) == "dist new" {
 			result, err := managed.NewDist(ctx, managed.DistNewOptions{
 				WorkspaceOptions: workspaceOptions, LockOptions: lockOptions, Repository: repository,
-				Name: inv.Positionals[0], Format: inv.Format,
+				Name: inv.Positionals[0], Format: inv.Format, Architectures: inv.Architectures,
 			})
 			return managedOutput{repository: repository, result: result, preserveFailureResult: result.Name != "", human: distHuman("created", result)}, err
 		}
@@ -652,7 +652,7 @@ func failureInvocationContext(args []string) (string, bool) {
 		case "-h", "--help", "--version", "-N", "--no-wait":
 			// Recognized value-free global options do not participate in
 			// command discovery, even when their use is invalid.
-		case "--protect", "-j", "--jobs", "--metadata-timestamp", "-S", "--sign-with", "--format":
+		case "--protect", "-j", "--jobs", "--metadata-timestamp", "-S", "--sign-with", "--format", "--arch":
 			remaining = append(remaining, token)
 			if !inline && index+1 < len(args) {
 				index++

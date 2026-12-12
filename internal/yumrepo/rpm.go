@@ -3,8 +3,6 @@ package yumrepo
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -12,22 +10,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"unicode/utf8"
 
 	crpm "github.com/cavaliergopher/rpm"
-	"github.com/pgsty/sow/internal/workmetrics"
+	"golang.org/x/sys/unix"
 )
 
-var (
-	rpmHashBufferPool = sync.Pool{New: func() any {
-		buffer := make([]byte, 128*1024)
-		return &buffer
-	}}
-	rpmReaderPool = sync.Pool{New: func() any {
-		return bufio.NewReaderSize(strings.NewReader(""), 128*1024)
-	}}
-)
+var rpmReaderPool = sync.Pool{New: func() any {
+	return bufio.NewReaderSize(strings.NewReader(""), 128*1024)
+}}
 
 const (
 	tagName            = 1000
@@ -48,6 +39,7 @@ const (
 	tagFileModes       = 1030
 	tagFileFlags       = 1037
 	tagSourceRPM       = 1044
+	tagSourcePackage   = 1106
 	tagProvideNames    = 1047
 	tagRequireFlags    = 1048
 	tagRequireNames    = 1049
@@ -105,6 +97,7 @@ type changelog struct {
 }
 
 type packageMetadata struct {
+	verifiedStat                 *unix.Stat_t
 	Name, Version, Release, Arch string
 	Epoch                        int64
 	Checksum, Location           string
@@ -275,84 +268,6 @@ func readFlatPackage(ctx context.Context, in PackageInput) (*packageMetadata, er
 	return metadata, nil
 }
 
-// InspectPackageReader parses and hashes one RPM through a caller-owned
-// seekable descriptor. The caller binds the descriptor to its intended
-// path/inode and closes it. Hashing before and after header parsing guarantees
-// that the returned NEVRA and digest describe one stable byte sequence.
-func InspectPackageReader(ctx context.Context, input io.ReadSeeker, originalBasename string) (PackageInfo, error) {
-	if ctx == nil {
-		return PackageInfo{}, fmt.Errorf("yumrepo: nil context")
-	}
-	if err := ctx.Err(); err != nil {
-		return PackageInfo{}, err
-	}
-	if input == nil {
-		return PackageInfo{}, fmt.Errorf("%w: nil RPM reader", ErrInvalidPackage)
-	}
-	if originalBasename == "" || path.Base(originalBasename) != originalBasename || filepath.Base(originalBasename) != originalBasename ||
-		!strings.HasSuffix(originalBasename, ".rpm") || !safeManagedRPMBasename(originalBasename) {
-		return PackageInfo{}, fmt.Errorf("%w: invalid RPM basename %q", ErrInvalidPackage, originalBasename)
-	}
-	hashRPM := func() (string, int64, error) {
-		if _, err := input.Seek(0, io.SeekStart); err != nil {
-			return "", 0, err
-		}
-		hasher := sha256.New()
-		buffer := rpmHashBufferPool.Get().(*[]byte)
-		defer rpmHashBufferPool.Put(buffer)
-		size, err := io.CopyBuffer(hasher, &contextReader{ctx: ctx, r: input}, *buffer)
-		if err != nil {
-			return "", 0, err
-		}
-		workmetrics.RecordFullPackageRead(ctx, size)
-		return hex.EncodeToString(hasher.Sum(nil)), size, nil
-	}
-	firstHash, firstSize, err := hashRPM()
-	if err != nil {
-		return PackageInfo{}, fmt.Errorf("%w: hash RPM reader: %v", ErrInvalidPackage, err)
-	}
-	if _, err := input.Seek(0, io.SeekStart); err != nil {
-		return PackageInfo{}, fmt.Errorf("%w: rewind RPM reader: %v", ErrInvalidPackage, err)
-	}
-	reader := rpmReaderPool.Get().(*bufio.Reader)
-	reader.Reset(input)
-	pkg, err := crpm.Read(reader)
-	reader.Reset(strings.NewReader(""))
-	rpmReaderPool.Put(reader)
-	if err != nil {
-		return PackageInfo{}, fmt.Errorf("%w: parse RPM reader: %v", ErrInvalidPackage, err)
-	}
-	if err := validatePackageSizeTags(pkg); err != nil {
-		return PackageInfo{}, fmt.Errorf("%w: parse RPM reader: %v", ErrInvalidPackage, err)
-	}
-	name := tagString(&pkg.Header, tagName)
-	version := tagString(&pkg.Header, tagVersion)
-	release := tagString(&pkg.Header, tagRelease)
-	architecture, err := normalizedRPMArchitecture(&pkg.Header, originalBasename)
-	if err != nil {
-		return PackageInfo{}, fmt.Errorf("%w: %v", ErrInvalidPackage, err)
-	}
-	epoch := tagInt(&pkg.Header, tagEpoch)
-	sourceRPM := tagString(&pkg.Header, tagSourceRPM)
-	if name == "" || version == "" || release == "" || architecture == "" ||
-		!validXMLString(name) || !validXMLString(version) || !validXMLString(release) || !validXMLString(architecture) || epoch < 0 {
-		return PackageInfo{}, fmt.Errorf("%w: RPM reader lacks required NEVRA fields", ErrInvalidPackage)
-	}
-	location, err := packageLocation(name, originalBasename, true)
-	if err != nil {
-		return PackageInfo{}, err
-	}
-	secondHash, secondSize, err := hashRPM()
-	if err != nil {
-		return PackageInfo{}, fmt.Errorf("%w: rehash RPM reader: %v", ErrInvalidPackage, err)
-	}
-	if firstHash != secondHash || firstSize != secondSize {
-		return PackageInfo{}, fmt.Errorf("%w: RPM reader changed while being inspected", ErrInvalidPackage)
-	}
-	return PackageInfo{Name: name, Source: sourceNameFromRPM(sourceRPM, name, version, release), SourceRPM: sourceRPM, Version: version, Release: release, Epoch: epoch, Arch: architecture,
-		SHA256: secondHash, Size: secondSize, Location: location}, nil
-}
-
 func readPackage(ctx context.Context, in PackageInput) (*packageMetadata, error) {
 	return readPackageWithManagedBasename(ctx, in, false)
 }
@@ -369,47 +284,44 @@ func readPackageWithManagedBasename(ctx context.Context, in PackageInput, allowM
 	if in.Path == "" {
 		return nil, fmt.Errorf("%w: empty path", ErrInvalidPackage)
 	}
-	f, err := os.OpenFile(in.Path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, err := os.OpenFile(in.Path, os.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("%w: open %q: %v", ErrInvalidPackage, in.Path, err)
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &stat); err != nil {
 		return nil, fmt.Errorf("%w: stat %q: %v", ErrInvalidPackage, in.Path, err)
 	}
-	if !info.Mode().IsRegular() {
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG {
 		return nil, fmt.Errorf("%w: %q is not a regular file", ErrInvalidPackage, in.Path)
 	}
 
-	h := sha256.New()
-	buffer := rpmHashBufferPool.Get().(*[]byte)
-	defer rpmHashBufferPool.Put(buffer)
-	read, err := io.CopyBuffer(h, &contextReader{ctx: ctx, r: f}, *buffer)
+	content, err := readRPMContent(ctx, f, nil, false)
 	if err != nil {
-		return nil, fmt.Errorf("%w: hash %q: %v", ErrInvalidPackage, in.Path, err)
+		return nil, fmt.Errorf("inspect %q: %w", in.Path, err)
 	}
-	workmetrics.RecordFullPackageRead(ctx, read)
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("%w: rewind %q: %v", ErrInvalidPackage, in.Path, err)
-	}
-	reader := rpmReaderPool.Get().(*bufio.Reader)
-	reader.Reset(f)
-	pkg, err := crpm.Read(reader)
-	reader.Reset(strings.NewReader(""))
-	rpmReaderPool.Put(reader)
-	if err != nil {
-		return nil, fmt.Errorf("%w: parse %q: %v", ErrInvalidPackage, in.Path, err)
-	}
-	if err := validatePackageSizeTags(pkg); err != nil {
-		return nil, fmt.Errorf("%w: parse %q: %v", ErrInvalidPackage, in.Path, err)
-	}
-
 	basename := in.Basename
 	if basename == "" {
 		basename = filepath.Base(in.Path)
 	}
-	return packageMetadataFromParsedRPM(pkg, in, basename, hex.EncodeToString(h.Sum(nil)), read, info.ModTime().Unix(), allowManagedBasename)
+	metadata, err := packageMetadataFromParsedRPM(content.pkg, in, basename, content.SHA256, content.Size, int64(stat.Mtim.Sec), allowManagedBasename)
+	if err != nil {
+		return nil, err
+	}
+	if content.covered {
+		metadata.verifiedStat = &stat
+	}
+	return metadata, nil
+}
+
+// VerifiedStat binds embedded header and payload checksums to the descriptor
+// that supplied the indexed bytes. Prune uses it to detect later changes.
+func (p *FlatPackage) VerifiedStat() (unix.Stat_t, bool) {
+	if p == nil || p.metadata == nil || p.metadata.verifiedStat == nil {
+		return unix.Stat_t{}, false
+	}
+	return *p.metadata.verifiedStat, true
 }
 
 func packageMetadataFromParsedRPM(pkg *crpm.Package, in PackageInput, basename, checksum string, packageSize, fileTime int64, allowManagedBasename bool) (*packageMetadata, error) {
@@ -442,10 +354,7 @@ func packageMetadataFromParsedRPM(pkg *crpm.Package, in PackageInput, basename, 
 		}
 		location = in.Location
 	}
-	architecture, err := normalizedRPMArchitecture(&pkg.Header, basename)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %q: %v", ErrInvalidPackage, in.Path, err)
-	}
+	architecture := rpmArchitecture(pkg)
 	m := &packageMetadata{
 		Name:          name,
 		Version:       tagString(&pkg.Header, tagVersion),
@@ -616,14 +525,14 @@ func safeManagedPackageComponent(value string) bool {
 	return true
 }
 
-func normalizedRPMArchitecture(header *crpm.Header, basename string) (string, error) {
-	// Filename is not package identity. Source-package rejection and every
-	// architecture decision must use the parsed RPM header, so a binary RPM
-	// merely renamed to *.src.rpm is still indexed as its real architecture.
-	// Valid source RPMs carry src/nosrc in RPMTAG_ARCH and are rejected by the
-	// P0 caller after inspection.
-	_ = basename
-	return tagString(header, tagArch), nil
+// Source RPMs often retain the build architecture (including noarch).
+// Only package data determines identity, even for a renamed binary.
+func rpmArchitecture(pkg *crpm.Package) string {
+	arch := tagString(&pkg.Header, tagArch)
+	if arch != "nosrc" && (tagInt(&pkg.Header, tagSourcePackage) == 1 || pkg.Lead.Type == 1) {
+		return "src"
+	}
+	return arch
 }
 
 func validatePackageSizeTags(pkg *crpm.Package) error {

@@ -65,7 +65,19 @@ func InspectManagedPackageFactsReaderKnown(ctx context.Context, input io.ReadSee
 	if !factsSHA256Pattern.MatchString(digest) {
 		return nil, PackageInfo{}, fmt.Errorf("%w: invalid known RPM identity", ErrInvalidPackage)
 	}
-	metadata, err := readManagedPackageMetadata(ctx, input, originalBasename, digest, size)
+	return managedRPMFacts(readManagedPackageMetadata(ctx, input, originalBasename, digest, size))
+}
+
+// ManagedFacts projects the headers authenticated by RPMProbe.ReadContent without
+// opening the file again.
+func (content RPMContent) ManagedFacts(basename string) (*PackageFacts, PackageInfo, error) {
+	if content.pkg == nil || !safeManagedRPMBasename(basename) {
+		return nil, PackageInfo{}, fmt.Errorf("%w: invalid RPM facts input", ErrInvalidPackage)
+	}
+	return managedRPMFacts(managedRPMMetadata(content.pkg, basename, content.SHA256, content.Size))
+}
+
+func managedRPMFacts(metadata *packageMetadata, err error) (*PackageFacts, PackageInfo, error) {
 	if err != nil {
 		return nil, PackageInfo{}, err
 	}
@@ -82,19 +94,13 @@ type UnverifiedPackageCoordinate struct {
 	Epoch                                           int64
 }
 
-// ProbePackageCoordinateReader does not authenticate payload bytes. A caller
-// accepting a package must bind the same descriptor's complete identity from
-// before this probe through its full content read and final facts inspection.
-func ProbePackageCoordinateReader(ctx context.Context, input io.ReadSeeker, originalBasename string, size int64) (UnverifiedPackageCoordinate, error) {
-	metadata, err := readManagedPackageMetadata(ctx, input, originalBasename, "", size)
-	if err != nil {
-		return UnverifiedPackageCoordinate{}, err
-	}
-	if err := validateUnverifiedPackageMetadata(metadata); err != nil {
-		return UnverifiedPackageCoordinate{}, err
-	}
-	info := packageInfo(metadata)
-	return UnverifiedPackageCoordinate{Name: info.Name, Source: info.Source, SourceRPM: info.SourceRPM, Version: info.Version, Release: info.Release, Arch: info.Arch, Epoch: info.Epoch}, nil
+// Coordinate extracts only the fields needed for routing. Dependency and
+// file metadata is projected once, after verifying the complete stream.
+func (p *RPMProbe) Coordinate() UnverifiedPackageCoordinate {
+	h := &p.pkg.Header
+	name, version, release := tagString(h, tagName), tagString(h, tagVersion), tagString(h, tagRelease)
+	sourceRPM := cleanXMLString(tagString(h, tagSourceRPM))
+	return UnverifiedPackageCoordinate{Name: name, Source: sourceNameFromRPM(sourceRPM, name, version, release), SourceRPM: sourceRPM, Version: version, Release: release, Arch: rpmArchitecture(p.pkg), Epoch: tagInt(h, tagEpoch)}
 }
 
 func readManagedPackageMetadata(ctx context.Context, input io.ReadSeeker, originalBasename, digest string, size int64) (*packageMetadata, error) {
@@ -122,6 +128,10 @@ func readManagedPackageMetadata(ctx context.Context, input io.ReadSeeker, origin
 	if err := validatePackageSizeTags(pkg); err != nil {
 		return nil, fmt.Errorf("%w: parse RPM facts reader: %v", ErrInvalidPackage, err)
 	}
+	return managedRPMMetadata(pkg, originalBasename, digest, size)
+}
+
+func managedRPMMetadata(pkg *crpm.Package, originalBasename, digest string, size int64) (*packageMetadata, error) {
 	metadata, err := packageMetadataFromParsedRPM(pkg, PackageInput{Path: "authenticated-rpm", Basename: originalBasename, FileTime: unixEpoch}, originalBasename, digest, size, 0, true)
 	if err != nil {
 		return nil, err

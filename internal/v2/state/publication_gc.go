@@ -6,10 +6,12 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
 	"sort"
+	"time"
 )
 
 // PublicationRootRequirement is the private state snapshot against which a
@@ -48,6 +50,101 @@ func (s *Store) PublicationRootRequirement(ctx context.Context) (PublicationRoot
 		return PublicationRootRequirement{}, err
 	}
 	return out, nil
+}
+
+// LocalPublicationRoots is the local-only projection under the repository
+// writer lock. A write in progress may still need its entire source generation.
+// Once applied, the target owns an independent copy and enforces cache grace
+// on remote deletion. Locally only newly published payloads start a grace
+// window. Carrying the same pool file through another release cannot renew it.
+func (s *Store) LocalPublicationRoots(ctx context.Context, now time.Time, paths []string) (PublicationRootRequirement, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return PublicationRootRequirement{}, err
+	}
+	defer tx.Rollback()
+	active, err := hasWriteActivePublicationOn(ctx, tx)
+	if err != nil {
+		return PublicationRootRequirement{}, err
+	}
+	if active {
+		return publicationRootRequirementTx(ctx, tx)
+	}
+	var invalid bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM publication_target_bindings) != (SELECT count(*) FROM publication_target_heads)
+		OR EXISTS(SELECT 1 FROM publication_checkpoints WHERE inventory_complete != 1)
+		OR EXISTS(SELECT 1 FROM publication_attempts a
+			LEFT JOIN publication_checkpoints c USING(attempt_identity)
+			LEFT JOIN publication_grace_records g USING(checkpoint_identity)
+			WHERE a.phase = 'grace' AND (g.state IS NULL OR g.state != 'grace'))`).Scan(&invalid); err != nil || invalid {
+		return PublicationRootRequirement{}, err
+	}
+	// Resolve deadlines before looking up any payloads.
+	rows, err := tx.QueryContext(ctx, `SELECT g.checkpoint_identity, g.not_before, c.applied_at, b.max_cache_ttl_ns
+FROM publication_grace_records g
+JOIN publication_checkpoints c USING(checkpoint_identity)
+JOIN publication_target_bindings b ON b.target_identity = g.target_identity
+WHERE g.state = 'grace'`)
+	if err != nil {
+		return PublicationRootRequirement{}, err
+	}
+	var pending []string
+	for rows.Next() {
+		var checkpoint, deadline, applied string
+		var ttl int64
+		if err := rows.Scan(&checkpoint, &deadline, &applied, &ttl); err != nil {
+			rows.Close()
+			return PublicationRootRequirement{}, err
+		}
+		until, err := effectivePublicationGraceDeadline(deadline, applied, ttl)
+		if err != nil {
+			rows.Close()
+			return PublicationRootRequirement{}, err
+		}
+		if now.Before(until) {
+			pending = append(pending, checkpoint)
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return PublicationRootRequirement{}, err
+	}
+	if len(pending) == 0 {
+		return PublicationRootRequirement{StateComplete: true}, tx.Commit()
+	}
+	encoded, err := json.Marshal(paths)
+	if err != nil {
+		return PublicationRootRequirement{}, err
+	}
+	windows, err := json.Marshal(pending)
+	if err != nil {
+		return PublicationRootRequirement{}, err
+	}
+	// Protect newly observed inventory, including retained files outside
+	// the source generation. A previously removed file can still appear
+	// in the old inventory, so reintroduction is determined by manifests.
+	rows, err = tx.QueryContext(ctx, `WITH paths(path) AS MATERIALIZED (SELECT value FROM json_each(?))
+SELECT i.path, i.size, i.sha256
+FROM json_each(?) AS w
+JOIN publication_checkpoints c ON c.checkpoint_identity = w.value
+JOIN publication_attempts a USING(attempt_identity)
+LEFT JOIN publication_checkpoints prev ON prev.checkpoint_identity = a.base_checkpoint
+CROSS JOIN paths p CROSS JOIN publication_inventory i
+WHERE i.checkpoint_identity = c.checkpoint_identity AND i.path = p.path AND i.phase = 'payload'
+AND NOT EXISTS (SELECT 1 FROM generation_files f WHERE f.generation = prev.generation AND f.path = i.path
+    AND f.phase = 'payload' AND f.size = i.size AND f.sha256 = i.sha256)
+AND (EXISTS (SELECT 1 FROM generation_files f WHERE f.generation = c.generation AND f.path = i.path
+    AND f.phase = 'payload' AND f.size = i.size AND f.sha256 = i.sha256)
+ OR NOT EXISTS (SELECT 1 FROM publication_inventory f WHERE f.checkpoint_identity = a.base_checkpoint AND f.path = i.path
+    AND f.phase = 'payload' AND f.size = i.size AND f.sha256 = i.sha256))`, string(encoded), string(windows))
+	if err != nil {
+		return PublicationRootRequirement{}, err
+	}
+	roots := make(map[string]GenerationFile)
+	if err := collectInventoryRoots(rows, roots); err != nil {
+		return PublicationRootRequirement{}, err
+	}
+	return PublicationRootRequirement{StateComplete: true, MinimumRoots: sortedPublicationRoots(roots)}, tx.Commit()
 }
 
 func publicationRootRequirementTx(ctx context.Context, tx *sql.Tx) (PublicationRootRequirement, error) {
@@ -158,38 +255,6 @@ ORDER BY target_generation`)
 		}
 	}
 
-	checkpointRows, err := tx.QueryContext(ctx, `SELECT DISTINCT c.checkpoint_identity, c.inventory_complete
-FROM publication_checkpoints AS c
-WHERE EXISTS (SELECT 1 FROM publication_target_heads AS h WHERE h.checkpoint_identity = c.checkpoint_identity)
-   OR EXISTS (SELECT 1 FROM publication_grace_records AS g WHERE g.checkpoint_identity = c.checkpoint_identity)
-   OR EXISTS (SELECT 1 FROM publication_candidate_reports AS r WHERE r.checkpoint_identity = c.checkpoint_identity)
-	   OR EXISTS (SELECT 1 FROM publication_attempts AS a WHERE a.phase NOT IN ('done', 'abandoned') AND a.base_checkpoint = c.checkpoint_identity)
-ORDER BY c.checkpoint_identity`)
-	if err != nil {
-		return PublicationRootRequirement{}, err
-	}
-	type checkpointEvidence struct {
-		identity string
-		complete bool
-	}
-	checkpoints := []checkpointEvidence{}
-	for checkpointRows.Next() {
-		var entry checkpointEvidence
-		if err := checkpointRows.Scan(&entry.identity, &entry.complete); err != nil {
-			checkpointRows.Close()
-			return PublicationRootRequirement{}, err
-		}
-		checkpoints = append(checkpoints, entry)
-	}
-	if err := errors.Join(checkpointRows.Err(), checkpointRows.Close()); err != nil {
-		return PublicationRootRequirement{}, err
-	}
-	for _, checkpoint := range checkpoints {
-		if !checkpoint.complete {
-			result.StateComplete = false
-		}
-	}
-
 	// Until expiry has been acknowledged with terminal retention/deletion
 	// evidence, every locally-addressable payload observed in the applied
 	// checkpoint inventory remains a GC root. An applied checkpoint is also
@@ -207,26 +272,34 @@ WHERE i.phase = 'payload'
 	if err != nil {
 		return PublicationRootRequirement{}, err
 	}
-	for inventoryRows.Next() {
-		var root GenerationFile
-		root.Phase = "payload"
-		if err := inventoryRows.Scan(&root.Path, &root.Size, &root.SHA256); err != nil {
-			inventoryRows.Close()
-			return PublicationRootRequirement{}, err
-		}
-		if err := addPublicationRoot(roots, root); err != nil {
-			inventoryRows.Close()
-			return PublicationRootRequirement{}, err
-		}
-	}
-	if err := errors.Join(inventoryRows.Err(), inventoryRows.Close()); err != nil {
+	if err := collectInventoryRoots(inventoryRows, roots); err != nil {
 		return PublicationRootRequirement{}, err
 	}
-	for _, root := range roots {
-		result.MinimumRoots = append(result.MinimumRoots, root)
-	}
-	sort.Slice(result.MinimumRoots, func(i, j int) bool { return result.MinimumRoots[i].Path < result.MinimumRoots[j].Path })
+	result.MinimumRoots = sortedPublicationRoots(roots)
 	return result, nil
+}
+
+func collectInventoryRoots(rows *sql.Rows, roots map[string]GenerationFile) error {
+	defer rows.Close()
+	for rows.Next() {
+		root := GenerationFile{Phase: "payload"}
+		if err := rows.Scan(&root.Path, &root.Size, &root.SHA256); err != nil {
+			return err
+		}
+		if err := addPublicationRoot(roots, root); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func sortedPublicationRoots(roots map[string]GenerationFile) []GenerationFile {
+	result := make([]GenerationFile, 0, len(roots))
+	for _, root := range roots {
+		result = append(result, root)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Path < result[j].Path })
+	return result
 }
 
 func validatePublicationEvidenceForGC(ctx context.Context, tx *sql.Tx) error {

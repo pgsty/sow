@@ -204,7 +204,7 @@ func scanPackages(ctx context.Context, dir string, jobs int, pigsty, strict, rpm
 	facts := make([]packageFact, 0, len(candidates))
 	for i, parseErr := range parseErrors {
 		if parseErr != nil {
-			if strict || KindOf(parseErr) == KindIntegrity {
+			if strict || KindOf(parseErr) == KindIntegrity || (rpmOnly && errors.Is(parseErr, yumrepo.ErrRPMChecksum)) {
 				return scanResult{}, parseErr
 			}
 			reason := parseErr.Error()

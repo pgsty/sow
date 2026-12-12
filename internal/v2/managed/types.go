@@ -138,6 +138,7 @@ type DistShowOptions struct {
 }
 
 type DistNewOptions struct {
+	Architectures []string
 	WorkspaceOptions
 	LockOptions
 	Repository string

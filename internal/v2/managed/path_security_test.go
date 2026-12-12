@@ -116,7 +116,11 @@ func TestPublicSnapshotsAuthenticateFileReads(t *testing.T) {
 					case "full":
 						snapshot, err = scanPublicGenerationSnapshot(ctx, root)
 					case "fast":
-						snapshot, _, err = scanCurrentPublicGenerationFast(ctx, root, []state.GenerationFile{want}, store)
+						packages, loadErr := store.PackageFiles(ctx)
+						if loadErr != nil {
+							t.Fatal(loadErr)
+						}
+						snapshot, _, err = scanCurrentPublicGenerationFast(ctx, root, state.GenerationHead{Manifest: []state.GenerationFile{want}, Packages: packages}, store)
 					case "evidence":
 						snapshot, err = scanPublicGenerationSnapshotForLayoutWithEvidence(ctx, root, state.LayoutSinglePayloadV1, newPayloadEvidenceRegistry())
 					}

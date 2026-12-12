@@ -17,6 +17,7 @@ import (
 type LocalGCInventory struct {
 	RepositoryID string
 	Generation   GenerationID
+	Head         GenerationHead
 	Candidates   []PackageObject
 }
 
@@ -32,10 +33,11 @@ func (s *Store) LocalGCInventory(ctx context.Context) (LocalGCInventory, error) 
 	if err := requireTerminalLayoutOn(ctx, tx); err != nil {
 		return LocalGCInventory{}, err
 	}
-	if err := s.checkOn(ctx, tx); err != nil {
+	var inventory LocalGCInventory
+	inventory.Head, err = s.checkedGenerationHeadOn(ctx, tx)
+	if err != nil {
 		return LocalGCInventory{}, err
 	}
-	var inventory LocalGCInventory
 	var status string
 	var pending int64
 	if err := tx.QueryRowContext(ctx, `SELECT repository_id, built_generation, status FROM repository_state WHERE singleton = 1`).Scan(&inventory.RepositoryID, &inventory.Generation, &status); err != nil {
@@ -44,7 +46,8 @@ func (s *Store) LocalGCInventory(ctx context.Context) (LocalGCInventory, error) 
 	if status != "clean" || inventory.Generation == 0 {
 		return LocalGCInventory{}, fmt.Errorf("%w: local GC requires a settled clean Built Generation", ErrConflict)
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM operations WHERE state NOT IN ('done', 'done_dirty', 'rolled_back', 'failed')`).Scan(&pending); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM operations WHERE state NOT IN ('done', 'done_dirty', 'rolled_back', 'failed'))
+ OR EXISTS(SELECT 1 FROM package_objects WHERE storage != 'pool')`).Scan(&pending); err != nil {
 		return LocalGCInventory{}, err
 	}
 	if pending != 0 {

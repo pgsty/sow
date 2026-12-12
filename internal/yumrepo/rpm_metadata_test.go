@@ -590,16 +590,23 @@ func TestUnverifiedCoordinateProbeUsesBoundedRPMHeaders(t *testing.T) {
 	}
 	data = append(data, make([]byte, 1<<20)...)
 	reader := &rpmCoordinateProbeReader{Reader: bytes.NewReader(data)}
-	hint, err := ProbePackageCoordinateReader(context.Background(), reader, "renamed.rpm", int64(len(data)))
-	if err != nil || hint.Name != "fixture" || hint.Version != "1.2.3" || hint.Release != "4" || hint.Arch != "x86_64" {
+	probe, err := ProbeRPM(context.Background(), reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hint := probe.Coordinate()
+	if hint.Name != "fixture" || hint.Version != "1.2.3" || hint.Release != "4" || hint.Arch != "x86_64" {
 		t.Fatalf("hint=%+v err=%v", hint, err)
 	}
 	if reader.read <= 0 || reader.read > 128<<10 {
 		t.Fatalf("header probe read %d bytes of a %d byte package", reader.read, len(data))
 	}
+	if _, err := probe.ReadContent(context.Background(), nil); err != nil || reader.read != int64(len(data)) {
+		t.Fatalf("probe + content read=%d size=%d err=%v", reader.read, len(data), err)
+	}
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := ProbePackageCoordinateReader(cancelled, reader, "renamed.rpm", int64(len(data))); err == nil {
+	if _, err := ProbeRPM(cancelled, reader); err == nil {
 		t.Fatal("cancelled probe accepted")
 	}
 	if _, _, err := InspectManagedPackageFactsReaderKnown(context.Background(), reader, "renamed.rpm", "", int64(len(data))); err == nil {

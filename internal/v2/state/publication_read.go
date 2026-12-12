@@ -369,12 +369,16 @@ WHERE r.target_identity = ? AND r.mode = 'conditional_delete'
 // builds and membership/lifecycle mutations must not replace those bytes until
 // publish resumes through applied; grace itself is deliberately not active.
 func (s *Store) HasWriteActivePublication(ctx context.Context) (bool, error) {
-	var count int
-	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM publication_attempts WHERE phase IN (
+	return hasWriteActivePublicationOn(ctx, s.db)
+}
+
+func hasWriteActivePublicationOn(ctx context.Context, q schemaQuerier) (bool, error) {
+	var active bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM publication_attempts WHERE phase IN (
  'planned', 'payload', 'immutable_metadata', 'pointer_prepared',
  'commit_intent', 'pointer_rollforward', 'verified', 'applied'
-)`).Scan(&count)
-	return count != 0, err
+))`).Scan(&active)
+	return active, err
 }
 
 // HasPendingPublicationMaintenance prevents a new target write from crossing
@@ -757,29 +761,37 @@ func getPublicationDeletionReceiptTx(ctx context.Context, tx *sql.Tx, reportIden
 // deletion receipts. A pending partial report is deliberately excluded: publish
 // is blocked until that report reaches its terminal phase.
 func (s *Store) PublicationLiveInventory(ctx context.Context, checkpointIdentity string) ([]PublicationInventoryObject, error) {
+	_, live, err := s.PublicationCheckpointInventory(ctx, checkpointIdentity)
+	return live, err
+}
+
+// PublicationCheckpointInventory reads and validates the immutable checkpoint
+// once, then applies deletion receipts from the same snapshot.
+func (s *Store) PublicationCheckpointInventory(ctx context.Context, checkpointIdentity string) (AppliedCheckpoint, []PublicationInventoryObject, error) {
 	if !validSHA256Text(checkpointIdentity) {
-		return nil, errors.New("invalid publication checkpoint identity")
+		return AppliedCheckpoint{}, nil, errors.New("invalid publication checkpoint identity")
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return AppliedCheckpoint{}, nil, err
 	}
 	defer tx.Rollback()
-	result, err := publicationLiveInventoryTx(ctx, tx, checkpointIdentity)
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
-func publicationLiveInventoryTx(ctx context.Context, tx *sql.Tx, checkpointIdentity string) ([]PublicationInventoryObject, error) {
 	checkpoint, err := getAppliedCheckpointTx(ctx, tx, checkpointIdentity)
 	if err != nil {
-		return nil, err
+		return AppliedCheckpoint{}, nil, err
 	}
+	live, err := publicationLiveInventoryTx(ctx, tx, checkpoint)
+	if err != nil {
+		return AppliedCheckpoint{}, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AppliedCheckpoint{}, nil, err
+	}
+	return checkpoint, live, nil
+}
+
+func publicationLiveInventoryTx(ctx context.Context, tx *sql.Tx, checkpoint AppliedCheckpoint) ([]PublicationInventoryObject, error) {
+	checkpointIdentity := checkpoint.CheckpointIdentity
 	rows, err := tx.QueryContext(ctx, `SELECT d.receipt_identity, d.report_identity, d.path, d.phase, d.size, d.sha256,
  d.remote_identity, d.storage_absent, d.public_absent, d.observed_at, r.checkpoint_identity
 FROM publication_deletion_receipts AS d

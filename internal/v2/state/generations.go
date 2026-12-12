@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -640,15 +642,18 @@ func ManifestBytes(input []GenerationFile) ([]byte, string, error) {
 }
 
 func ManifestBytesForLayout(input []GenerationFile, layout string) ([]byte, string, error) {
-	files, digest, err := normalizeManifestForLayout(input, layout)
-	if err != nil {
+	var output bytes.Buffer
+	if err := writeCanonicalManifest(&output, orderedManifest(input), layout); err != nil {
 		return nil, "", err
 	}
-	var output bytes.Buffer
-	for _, file := range files {
-		fmt.Fprintf(&output, "%s %d %s %s\n", file.SHA256, file.Size, file.Phase, file.Path)
-	}
-	return output.Bytes(), digest, nil
+	digest := sha256.Sum256(output.Bytes())
+	return output.Bytes(), hex.EncodeToString(digest[:]), nil
+}
+
+// ManifestDigest validates and hashes the canonical wire without retaining it.
+func ManifestDigest(input []GenerationFile) (string, error) {
+	_, digest, err := normalizeManifest(input)
+	return digest, err
 }
 
 // GenerationRetentionIdentity returns the immutable renderer and common RPM
@@ -901,20 +906,52 @@ func (s *Store) ValidateGenerationLedger(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := s.validateGenerationLedgerOn(ctx, tx); err != nil {
+	if _, err := s.validateGenerationLedgerOn(ctx, tx, true); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (s *Store) validateGenerationLedgerOn(ctx context.Context, q schemaQuerier) error {
+// GenerationHead binds a manifest to the package rows checked in the same
+// read transaction. Neither projection needs to be queried again for GC.
+type GenerationHead struct {
+	Manifest []GenerationFile
+	Packages PackageFiles
+}
+
+func (s *Store) CheckedGenerationHead(ctx context.Context) (GenerationHead, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return GenerationHead{}, err
+	}
+	defer tx.Rollback()
+	head, err := s.checkedGenerationHeadOn(ctx, tx)
+	if err != nil {
+		return GenerationHead{}, err
+	}
+	return head, tx.Commit()
+}
+
+func (s *Store) checkedGenerationHeadOn(ctx context.Context, q schemaQuerier) (GenerationHead, error) {
+	packages, err := s.checkRelationsOn(ctx, q)
+	if err != nil {
+		return GenerationHead{}, err
+	}
+	manifest, err := s.validateGenerationLedgerOn(ctx, q, false)
+	if err != nil {
+		return GenerationHead{}, err
+	}
+	return GenerationHead{Manifest: manifest, Packages: packages}, nil
+}
+
+func (s *Store) validateGenerationLedgerOn(ctx context.Context, q schemaQuerier, full bool) ([]GenerationFile, error) {
 	identity := RepositoryIdentity{LayoutVersion: LayoutC2V1}
 	manifestLayout := LayoutC2V1
 	if s.SchemaVersion() != 6 {
 		var err error
 		identity, err = repositoryIdentityOn(ctx, q)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		manifestLayout = identity.LayoutVersion
 		if manifestLayout == LayoutC2ToSingleV1 {
@@ -923,32 +960,37 @@ func (s *Store) validateGenerationLedgerOn(ctx context.Context, q schemaQuerier)
 	}
 	var current GenerationID
 	if err := q.QueryRowContext(ctx, `SELECT built_generation FROM repository_state WHERE singleton = 1`).Scan(&current); err != nil {
-		return err
+		return nil, err
 	}
-	rows, err := q.QueryContext(ctx, `SELECT generation, previous_generation, operation_id, manifest_sha256 FROM generations ORDER BY generation`)
+	rows, err := q.QueryContext(ctx, `SELECT g.generation, g.previous_generation, g.operation_id, g.manifest_sha256, COALESCE(o.kind, ''), COALESCE(o.state, '')
+FROM generations AS g LEFT JOIN operations AS o ON o.id = g.operation_id ORDER BY g.generation`)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	infos := []GenerationInfo{}
+	type ledgerEntry struct {
+		GenerationInfo
+		kind, state string
+	}
+	var infos []ledgerEntry
 	for rows.Next() {
-		var info GenerationInfo
-		if err := rows.Scan(&info.Generation, &info.PreviousGeneration, &info.OperationID, &info.ManifestSHA256); err != nil {
+		var info ledgerEntry
+		if err := rows.Scan(&info.Generation, &info.PreviousGeneration, &info.OperationID, &info.ManifestSHA256, &info.kind, &info.state); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		infos = append(infos, info)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
+		return nil, err
 	}
 	if len(infos) == 0 {
 		if current == 0 {
-			return nil
+			return nil, nil
 		}
-		return fmt.Errorf("%w: built generation %d predates the retained ledger", ErrNotFound, current)
+		return nil, fmt.Errorf("%w: built generation %d predates the retained ledger", ErrNotFound, current)
 	}
 	if current != infos[len(infos)-1].Generation {
-		return fmt.Errorf("%w: current generation %d differs from ledger head %d", ErrConflict, current, infos[len(infos)-1].Generation)
+		return nil, fmt.Errorf("%w: current generation %d differs from ledger head %d", ErrConflict, current, infos[len(infos)-1].Generation)
 	}
 	previousGeneration := GenerationID(0)
 	previousManifest := []GenerationFile{}
@@ -961,61 +1003,67 @@ func (s *Store) validateGenerationLedgerOn(ctx context.Context, q schemaQuerier)
 			follows = nextErr == nil && info.Generation == expected
 		}
 		if info.PreviousGeneration != previousGeneration || !follows {
-			return fmt.Errorf("%w: generation %d does not follow retained generation %d", ErrConflict, info.Generation, previousGeneration)
+			return nil, fmt.Errorf("%w: generation %d does not follow retained generation %d", ErrConflict, info.Generation, previousGeneration)
 		}
 		if _, duplicate := seenOperations[info.OperationID]; duplicate {
-			return fmt.Errorf("%w: operation %s owns more than one Generation", ErrConflict, info.OperationID)
+			return nil, fmt.Errorf("%w: operation %s owns more than one Generation", ErrConflict, info.OperationID)
 		}
 		seenOperations[info.OperationID] = struct{}{}
-		var operationKind, operationState string
-		if err := q.QueryRowContext(ctx, `SELECT kind, state FROM operations WHERE id = ?`, info.OperationID).Scan(&operationKind, &operationState); err != nil {
-			return fmt.Errorf("%w: generation %d operation is unavailable", ErrConflict, info.Generation)
-		}
-		if OperationState(operationState) != OperationDone {
-			return fmt.Errorf("%w: generation %d operation is %s", ErrConflict, info.Generation, operationState)
+		if OperationState(info.state) != OperationDone {
+			return nil, fmt.Errorf("%w: generation %d operation is %s", ErrConflict, info.Generation, info.state)
 		}
 		generationLayout := manifestLayout
 		if identity.LayoutVersion == LayoutSinglePayloadV1 && identity.TransitionReceiptSHA256 != "" && !transitionSeen {
-			if operationKind == "layout.migrate" {
+			if info.kind == "layout.migrate" {
 				transitionSeen = true
 				generationLayout = LayoutSinglePayloadV1
 			} else {
 				generationLayout = LayoutC2V1
 			}
-		} else if operationKind == "layout.migrate" {
-			return fmt.Errorf("%w: unexpected or duplicate layout migration generation %d", ErrConflict, info.Generation)
+		} else if info.kind == "layout.migrate" {
+			return nil, fmt.Errorf("%w: unexpected or duplicate layout migration generation %d", ErrConflict, info.Generation)
+		}
+		// The complete chain of generation headers and owning operations is
+		// cheap. Only an audit needs every historical file and delta.
+		previousGeneration = info.Generation
+		if !full && index < len(infos)-2 {
+			continue
 		}
 		manifest, err := generationManifestOn(ctx, q, info.Generation)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		normalized, digest, err := normalizeManifestForLayout(manifest, generationLayout)
 		if err != nil || digest != info.ManifestSHA256 {
-			return fmt.Errorf("%w: generation %d manifest hash differs", ErrConflict, info.Generation)
+			return nil, fmt.Errorf("%w: generation %d manifest hash differs", ErrConflict, info.Generation)
 		}
 		if s.SchemaVersion() >= 7 {
 			if err := validateGenerationViewSignerCoverage(ctx, q, info.Generation, normalized); err != nil {
-				return err
+				return nil, err
 			}
 			if info.Generation == current {
 				if err := requireVerifiedGenerationSigners(ctx, q, info.Generation); err != nil {
-					return err
+					return nil, err
 				}
 			}
 		}
+		if !full && info.Generation != current {
+			previousManifest = normalized
+			continue
+		}
 		changes, err := generationChangesOn(ctx, q, info.Generation)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if err := validateChangesForLayout(changes, generationLayout); err != nil || !equalFileChanges(changes, DiffManifests(previousManifest, normalized)) {
-			return fmt.Errorf("%w: generation %d Changeset differs from its manifests", ErrConflict, info.Generation)
+		if err := validateChangesForLayout(changes, generationLayout); err != nil || !equalFileChanges(changes, diffOrderedManifests(previousManifest, normalized)) {
+			return nil, fmt.Errorf("%w: generation %d Changeset differs from its manifests", ErrConflict, info.Generation)
 		}
-		previousGeneration, previousManifest = info.Generation, normalized
+		previousManifest = normalized
 	}
 	if identity.LayoutVersion == LayoutSinglePayloadV1 && identity.TransitionReceiptSHA256 != "" && !transitionSeen {
-		return fmt.Errorf("%w: terminal transition receipt has no layout migration Generation", ErrConflict)
+		return nil, fmt.Errorf("%w: terminal transition receipt has no layout migration Generation", ErrConflict)
 	}
-	return nil
+	return previousManifest, nil
 }
 
 // normalizeLegacyRetainedGenerationLedgerTx repairs the one known truncated
@@ -1107,7 +1155,7 @@ func normalizeLegacyRetainedGenerationLedgerTx(ctx context.Context, tx *sql.Tx) 
 				return fmt.Errorf("%w: generation %d truncated Changeset is inconsistent: %v", ErrConflict, info.Generation, err)
 			}
 			firstManifest = append([]GenerationFile(nil), normalized...)
-		} else if !equalFileChanges(changes, DiffManifests(previousManifest, normalized)) {
+		} else if !equalFileChanges(changes, diffOrderedManifests(previousManifest, normalized)) {
 			return fmt.Errorf("%w: generation %d Changeset differs from its manifests", ErrConflict, info.Generation)
 		}
 		previousGeneration, previousManifest = info.Generation, normalized
@@ -1151,15 +1199,7 @@ func validateTruncatedLegacyChanges(changes []FileChange, target []GenerationFil
 		targetByPath[file.Path] = file
 	}
 	seen := make(map[string]struct{}, len(changes))
-	canonical := append([]FileChange(nil), changes...)
-	rank := map[string]int{"payload": 0, "metadata": 1, "pointer": 2, "delete": 3}
-	sort.Slice(canonical, func(i, j int) bool {
-		if rank[canonical[i].Phase] != rank[canonical[j].Phase] {
-			return rank[canonical[i].Phase] < rank[canonical[j].Phase]
-		}
-		return canonical[i].Path < canonical[j].Path
-	})
-	if !equalFileChanges(changes, canonical) {
+	if !slices.IsSortedFunc(changes, compareFileChanges) {
 		return errors.New("Changeset is not in canonical phase/path order")
 	}
 	for _, change := range changes {
@@ -1194,39 +1234,66 @@ func replaceGenerationChangesTx(ctx context.Context, tx *sql.Tx, operationID str
 	return insertOperationFilesTx(ctx, tx, operationID, changes)
 }
 
+// orderedManifest borrows already ordered manifests (including SQLite reads).
+// Never reorder the caller's slice when a renderer supplies unsorted files.
+func orderedManifest(files []GenerationFile) []GenerationFile {
+	for i := 1; i < len(files); i++ {
+		if files[i].Path < files[i-1].Path {
+			files = slices.Clone(files)
+			slices.SortFunc(files, func(a, b GenerationFile) int { return strings.Compare(a.Path, b.Path) })
+			break
+		}
+	}
+	return files
+}
+
+func compareFileChanges(a, b FileChange) int {
+	rank := func(phase string) int {
+		switch phase {
+		case "metadata":
+			return 1
+		case "pointer":
+			return 2
+		case "delete":
+			return 3
+		default:
+			return 0 // payload
+		}
+	}
+	if a.Phase != b.Phase {
+		return rank(a.Phase) - rank(b.Phase)
+	}
+	return strings.Compare(a.Path, b.Path)
+}
+
+// DiffManifests merges two path-ordered manifests. Only the changes need
+// storage and sorting into publication order.
 func DiffManifests(base, target []GenerationFile) []FileChange {
-	baseByPath := make(map[string]GenerationFile, len(base))
-	targetByPath := make(map[string]GenerationFile, len(target))
-	for _, file := range base {
-		baseByPath[file.Path] = file
-	}
-	for _, file := range target {
-		targetByPath[file.Path] = file
-	}
+	return diffOrderedManifests(orderedManifest(base), orderedManifest(target))
+}
+
+func diffOrderedManifests(base, target []GenerationFile) []FileChange {
 	changes := []FileChange{}
-	for path, file := range targetByPath {
-		previous, exists := baseByPath[path]
-		operation := "add"
-		if exists {
-			if previous.SHA256 == file.SHA256 && previous.Size == file.Size && previous.Phase == file.Phase {
+	for len(base) > 0 || len(target) > 0 {
+		if len(target) == 0 || len(base) > 0 && base[0].Path < target[0].Path {
+			changes = append(changes, FileChange{Operation: "delete", Path: base[0].Path, Phase: "delete"})
+			base = base[1:]
+			continue
+		}
+		file := target[0]
+		target = target[1:]
+		op := "add"
+		if len(base) > 0 && base[0].Path == file.Path {
+			previous := base[0]
+			base = base[1:]
+			if previous == file {
 				continue
 			}
-			operation = "update"
+			op = "update"
 		}
-		changes = append(changes, FileChange{Operation: operation, Path: path, Phase: file.Phase, Size: file.Size, SHA256: file.SHA256})
+		changes = append(changes, FileChange{Operation: op, Path: file.Path, Phase: file.Phase, Size: file.Size, SHA256: file.SHA256})
 	}
-	for path := range baseByPath {
-		if _, exists := targetByPath[path]; !exists {
-			changes = append(changes, FileChange{Operation: "delete", Path: path, Phase: "delete"})
-		}
-	}
-	sort.Slice(changes, func(i, j int) bool {
-		rank := map[string]int{"payload": 0, "metadata": 1, "pointer": 2, "delete": 3}
-		if rank[changes[i].Phase] != rank[changes[j].Phase] {
-			return rank[changes[i].Phase] < rank[changes[j].Phase]
-		}
-		return changes[i].Path < changes[j].Path
-	})
+	slices.SortFunc(changes, compareFileChanges)
 	return changes
 }
 
@@ -1251,7 +1318,7 @@ func recordGenerationTx(ctx context.Context, tx *sql.Tx, operationID string, gen
 	if err != nil {
 		return err
 	}
-	expectedChanges := DiffManifests(previousManifest, manifest)
+	expectedChanges := diffOrderedManifests(previousManifest, manifest)
 	if !equalFileChanges(changes, expectedChanges) {
 		return fmt.Errorf("%w: generation %d changes do not equal the manifest delta", ErrConflict, generation)
 	}
@@ -1272,45 +1339,15 @@ func recordGenerationTx(ctx context.Context, tx *sql.Tx, operationID string, gen
 }
 
 func generationManifestTx(ctx context.Context, tx *sql.Tx, generation GenerationID) ([]GenerationFile, error) {
-	if generation == 0 {
-		return []GenerationFile{}, nil
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT path, phase, size, sha256 FROM generation_files WHERE generation = ? ORDER BY path`, generation)
-	if err != nil {
-		return nil, fmt.Errorf("read generation %d manifest: %w", generation, err)
-	}
-	defer rows.Close()
-	files := []GenerationFile{}
-	for rows.Next() {
-		var file GenerationFile
-		if err := rows.Scan(&file.Path, &file.Phase, &file.Size, &file.SHA256); err != nil {
-			return nil, err
-		}
-		files = append(files, file)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	var exists int
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM generations WHERE generation = ?)`, generation).Scan(&exists); err != nil {
-		return nil, err
-	}
-	if exists == 0 {
+	files, err := generationManifestOn(ctx, tx, generation)
+	if errors.Is(err, ErrNotFound) {
 		return nil, fmt.Errorf("%w: previous generation %d has no retained manifest", ErrConflict, generation)
 	}
-	return files, nil
+	return files, err
 }
 
 func equalFileChanges(left, right []FileChange) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for index := range left {
-		if left[index] != right[index] {
-			return false
-		}
-	}
-	return true
+	return slices.Equal(left, right)
 }
 
 func (s *Store) FinalizeBuild(ctx context.Context, input FinalizeBuildInput) error {
@@ -1494,21 +1531,47 @@ func normalizeManifest(input []GenerationFile) ([]GenerationFile, string, error)
 }
 
 func normalizeManifestForLayout(input []GenerationFile, layout string) ([]GenerationFile, string, error) {
-	if layout != LayoutC2V1 && layout != LayoutSinglePayloadV1 {
-		return nil, "", fmt.Errorf("invalid manifest layout %q", layout)
+	files := orderedManifest(input)
+	digest, err := canonicalManifestDigest(files, layout)
+	if err != nil {
+		return nil, "", err
 	}
-	files := append([]GenerationFile(nil), input...)
-	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	return files, digest, nil
+}
+
+func canonicalManifestDigest(files []GenerationFile, layout string) (string, error) {
 	hash := sha256.New()
+	if err := writeCanonicalManifest(hash, files, layout); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// A nil writer validates the canonical order and contents without encoding.
+func writeCanonicalManifest(w io.Writer, files []GenerationFile, layout string) error {
+	if layout != LayoutC2V1 && layout != LayoutSinglePayloadV1 {
+		return fmt.Errorf("invalid manifest layout %q", layout)
+	}
+	var line []byte
 	previous := ""
 	for _, file := range files {
-		if file.Path == "" || !visibleASCIIPath(file.Path) || path.Clean(file.Path) != file.Path || file.Path == "." || file.Path == previous || strings.ContainsAny(file.Path, "\\\x00\r\n\t") || strings.HasPrefix(file.Path, "/") || strings.HasPrefix(file.Path, "../") || file.Size < 0 || !validSHA256Text(file.SHA256) || file.Phase != generationPhaseForLayout(file.Path, layout) {
-			return nil, "", fmt.Errorf("invalid generation file %#v", file)
+		if file.Path <= previous || !visibleASCIIPath(file.Path) || !validPublicationPath(file.Path) ||
+			file.Size < 0 || !validSHA256Text(file.SHA256) || file.Phase == "" || file.Phase != generationPhaseForLayout(file.Path, layout) {
+			return fmt.Errorf("invalid or unordered generation file %#v", file)
 		}
 		previous = file.Path
-		fmt.Fprintf(hash, "%s %d %s %s\n", file.SHA256, file.Size, file.Phase, file.Path)
+		if w == nil {
+			continue
+		}
+		line = append(line[:0], file.SHA256...)
+		line = strconv.AppendInt(append(line, ' '), file.Size, 10)
+		line = append(append(line, ' '), file.Phase...)
+		line = append(append(line, ' '), file.Path...)
+		if _, err := w.Write(append(line, '\n')); err != nil {
+			return err
+		}
 	}
-	return files, hex.EncodeToString(hash.Sum(nil)), nil
+	return nil
 }
 
 func visibleASCIIPath(value string) bool {

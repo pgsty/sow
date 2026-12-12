@@ -90,6 +90,9 @@ func Changes(ctx context.Context, opts ChangesOptions) (result ChangesResult, re
 		return result, fmt.Errorf("%w: changes check returned no verified public snapshot", ErrIntegrity)
 	}
 	physicalCurrent := checked.verification.Public.Manifest
+	if opts.Base != nil && *opts.Base > summary.BuiltGeneration {
+		return result, fmt.Errorf("%w: base generation %d is outside 0..%d", ErrRejected, *opts.Base, summary.BuiltGeneration)
+	}
 	if summary.BuiltGeneration == 0 {
 		if len(physicalCurrent) != 0 {
 			return result, fmt.Errorf("%w: Generation 0 public delivery tree is not empty", ErrIntegrity)
@@ -114,9 +117,6 @@ func Changes(ctx context.Context, opts ChangesOptions) (result ChangesResult, re
 		return result, err
 	}
 	base := *opts.Base
-	if base > summary.BuiltGeneration {
-		return result, fmt.Errorf("%w: base generation %d is outside 0..%d", ErrRejected, base, summary.BuiltGeneration)
-	}
 	result.Base = base
 	if base == summary.BuiltGeneration {
 		return result, nil

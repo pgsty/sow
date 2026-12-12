@@ -1188,41 +1188,31 @@ func (s *Store) Check(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := s.checkOn(ctx, tx); err != nil {
+	if err := validateSchemaOn(ctx, tx, s.schemaVersion); err != nil {
+		return err
+	}
+	if _, err := s.checkRelationsOn(ctx, tx); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (s *Store) checkOn(ctx context.Context, q schemaQuerier) error {
-	if err := validateSchemaOn(ctx, q, s.schemaVersion); err != nil {
-		return err
-	}
+// Writers validate the physical database on open. Recheck the logical
+// invariants after recovery without running another database-wide quick_check.
+func (s *Store) checkRelationsOn(ctx context.Context, q schemaQuerier) (PackageFiles, error) {
 	if err := s.validateSemanticState(ctx, q); err != nil {
-		return err
+		return nil, err
 	}
 	if s.schemaVersion >= 12 {
 		if err := validatePublicationTargetBindingRevisions(ctx, q); err != nil {
-			return fmt.Errorf("%w: validate publication target binding revisions: %v", ErrSchema, err)
+			return nil, fmt.Errorf("%w: validate publication target binding revisions: %v", ErrSchema, err)
 		}
 	}
-	// Row-level package validation is intentionally part of the semantic DB
-	// check. SQL constraints cannot express the source-derived pool path, and
-	// SQLite's ordinary UNIQUE collation does not model case-insensitive host
-	// filesystems.
-	if err := validatePackageObjectRows(ctx, q); err != nil {
-		return fmt.Errorf("%w: validate package objects: %v", ErrSchema, err)
+	files, err := packageFilesOn(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("%w: validate package objects: %v", ErrSchema, err)
 	}
-	var portableCollisions int64
-	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM (
-SELECT lower(pool_path) FROM package_objects GROUP BY lower(pool_path) HAVING count(*) > 1
-)`).Scan(&portableCollisions); err != nil {
-		return fmt.Errorf("%w: inspect portable package paths: %v", ErrSchema, err)
-	}
-	if portableCollisions != 0 {
-		return fmt.Errorf("%w: %d case-insensitive package Pool path collision(s)", ErrSchema, portableCollisions)
-	}
-	return nil
+	return files, nil
 }
 
 // validateSemanticState checks cross-table relations that SQLite foreign keys

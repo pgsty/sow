@@ -75,21 +75,20 @@ func TestValidatePackageSizeTagsRejectsSignedWraparound(t *testing.T) {
 	}
 }
 
-func TestNormalizedRPMArchitectureUsesHeaderNotBasename(t *testing.T) {
-	stringValue := func(value string) *crpm.Tag {
-		return &crpm.Tag{Type: crpm.TagTypeString, Value: []string{value}}
+func TestRPMArchitectureRecognizesSourceWithBuildArch(t *testing.T) {
+	pkg := &crpm.Package{Header: crpm.Header{Tags: map[int]*crpm.Tag{
+		tagArch: {Type: crpm.TagTypeString, Value: []string{"aarch64"}},
+	}}}
+	if got := rpmArchitecture(pkg); got != "aarch64" {
+		t.Fatal(got)
 	}
-	header := &crpm.Header{Tags: map[int]*crpm.Tag{tagArch: stringValue("aarch64")}}
-	for _, basename := range []string{"pkg-1-1.src.rpm", "pkg-1-1.nosrc.rpm"} {
-		if got, err := normalizedRPMArchitecture(header, basename); err != nil || got != "aarch64" {
-			t.Fatalf("basename=%s arch=%q err=%v", basename, got, err)
-		}
+	pkg.Lead.Type = 1
+	if got := rpmArchitecture(pkg); got != "src" {
+		t.Fatal(got)
 	}
-	if got, err := normalizedRPMArchitecture(header, "pkg-1-1.aarch64.rpm"); err != nil || got != "aarch64" {
-		t.Fatalf("binary arch=%q err=%v", got, err)
-	}
-	header.Tags[tagArch] = stringValue("src")
-	if got, err := normalizedRPMArchitecture(header, "looks-binary.rpm"); err != nil || got != "src" {
-		t.Fatalf("source header arch=%q err=%v", got, err)
+	pkg.Lead.Type = 0
+	pkg.Header.Tags[tagSourcePackage] = &crpm.Tag{Type: crpm.TagTypeInt32, Value: []int64{1}}
+	if got := rpmArchitecture(pkg); got != "src" {
+		t.Fatal(got)
 	}
 }

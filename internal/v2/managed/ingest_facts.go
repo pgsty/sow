@@ -38,6 +38,8 @@ type inspectedInput struct {
 type probedInput struct {
 	opened *rootedRegularFile
 	before rootedRegularIdentity
+	rpm    *yumrepo.RPMProbe
+	deb    *aptrepo.UnverifiedPackageCoordinate
 	object state.PackageObject // Unauthenticated routing fields; no digest/facts.
 }
 
@@ -93,25 +95,33 @@ func openInputProbe(ctx context.Context, input inputFile) (*probedInput, error) 
 	if err != nil {
 		return nil, errors.Join(err, opened.CloseVerified())
 	}
-	object, err := probeInputCoordinate(ctx, opened.file, input.Base, before.size)
+	probe := &probedInput{opened: opened, before: before}
+	probe.object, err = probe.coordinate(ctx, input.Base)
 	if err != nil {
 		return nil, errors.Join(err, opened.CloseVerified())
 	}
-	return &probedInput{opened: opened, before: before, object: object}, nil
+	return probe, nil
 }
 
-func probeInputCoordinate(ctx context.Context, file *os.File, basename string, size int64) (state.PackageObject, error) {
+func (probe *probedInput) coordinate(ctx context.Context, basename string) (state.PackageObject, error) {
+	file, size := probe.opened.file, probe.before.size
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return state.PackageObject{}, err
+	}
 	if strings.HasSuffix(basename, ".rpm") {
-		hint, err := yumrepo.ProbePackageCoordinateReader(ctx, file, basename, size)
+		rpm, err := yumrepo.ProbeRPM(ctx, file)
 		if err != nil {
 			return state.PackageObject{}, err
 		}
+		probe.rpm = rpm
+		hint := rpm.Coordinate()
 		return rpmObjectFromInfo(yumrepo.PackageInfo{Name: hint.Name, Source: hint.Source, SourceRPM: hint.SourceRPM, Version: hint.Version, Release: hint.Release, Arch: hint.Arch, Epoch: hint.Epoch, Size: size}, basename, "")
 	}
 	hint, err := aptrepo.ProbePackageCoordinateReader(ctx, file, "main", basename, size)
 	if err != nil {
 		return state.PackageObject{}, err
 	}
+	probe.deb = &hint
 	return debObjectFromInfo(aptrepo.Package{Name: hint.Name, Source: hint.Source, Version: hint.Version, Architecture: hint.Architecture, Size: size}, basename)
 }
 
@@ -124,7 +134,7 @@ func inspectProbedInput(ctx context.Context, probe *probedInput, snapshot, basen
 	var previousDigest string
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt != 0 {
-			hint, err := probeInputCoordinate(ctx, probe.opened.file, basename, before.size)
+			hint, err := probe.coordinate(ctx, basename)
 			if err != nil {
 				return inspectedInput{Err: err}
 			}
@@ -140,16 +150,12 @@ func inspectProbedInput(ctx context.Context, probe *probedInput, snapshot, basen
 				return inspectedInput{Err: err}
 			}
 		}
-		digests, readErr := readInputContent(ctx, probe.opened.file, created, before.size, probe.object.Format == "rpm")
+		digests, readErr := streamInputContent(ctx, probe.opened.file, created, before.size, probe.rpm)
 		var object state.PackageObject
 		var schema string
 		var facts []byte
 		if readErr == nil {
-			if copyPayload {
-				object, schema, facts, readErr = inspectSnapshotWithFacts(ctx, snapshot, basename, digests.SHA256, digests.RPMNeutralSHA256)
-			} else {
-				object, schema, facts, readErr = inspectInputReaderWithFacts(ctx, probe.opened.file, basename, digests, before.size)
-			}
+			object, schema, facts, readErr = digests.packageFacts(basename, probe.deb)
 		}
 		after, identityErr := snapshotRootedRegularIdentity(probe.opened)
 		if identityErr == nil && before.sameContentStat(after) {
@@ -181,33 +187,24 @@ func inspectProbedInput(ctx context.Context, probe *probedInput, snapshot, basen
 	return inspectedInput{Err: errors.New("managed: unstable package input")}
 }
 
-func inspectSnapshotWithFacts(ctx context.Context, filename, originalBasename, knownSHA, knownRPMNeutralSHA string) (state.PackageObject, string, []byte, error) {
-	opened, err := openRootedRegular(filepath.Dir(filename), filepath.Base(filename))
-	if err != nil {
-		return state.PackageObject{}, "", nil, err
-	}
-	object, schema, facts, inspectErr := inspectInputReaderWithFacts(ctx, opened.file, originalBasename, packageSnapshotDigests{SHA256: knownSHA, RPMNeutralSHA256: knownRPMNeutralSHA}, opened.before.Size())
-	return object, schema, facts, errors.Join(inspectErr, opened.CloseVerified())
-}
-
-func inspectInputReaderWithFacts(ctx context.Context, file *os.File, basename string, digests packageSnapshotDigests, size int64) (state.PackageObject, string, []byte, error) {
+func (digests inputContent) packageFacts(basename string, deb *aptrepo.UnverifiedPackageCoordinate) (state.PackageObject, string, []byte, error) {
 	switch {
 	case strings.HasSuffix(basename, ".rpm"):
-		facts, info, err := yumrepo.InspectManagedPackageFactsReaderKnown(ctx, file, basename, digests.SHA256, size)
+		facts, info, err := digests.RPM.ManagedFacts(basename)
 		if err != nil {
 			return state.PackageObject{}, "", nil, err
 		}
-		if digests.RPMNeutralSHA256 == "" {
+		if digests.RPM.NeutralSHA256 == "" {
 			return state.PackageObject{}, "", nil, errors.New("managed: missing RPM-neutral input digest")
 		}
-		object, err := rpmObjectFromInfo(info, basename, digests.RPMNeutralSHA256)
+		object, err := rpmObjectFromInfo(info, basename, digests.RPM.NeutralSHA256)
 		if err != nil {
 			return state.PackageObject{}, "", nil, err
 		}
 		blob, err := facts.MarshalBinary()
 		return object, yumrepo.PackageFactsSchema, blob, err
-	case strings.HasSuffix(basename, ".deb"):
-		info, err := aptrepo.InspectPackageReaderKnown(ctx, file, "main", basename, digests.SHA256, size)
+	case deb != nil:
+		info, err := deb.WithVerifiedDigest(digests.SHA256)
 		if err != nil {
 			return state.PackageObject{}, "", nil, err
 		}
@@ -355,66 +352,57 @@ func scanInputDirectory(ctx context.Context, path, display string, selected os.F
 	return files, err
 }
 
-type packageSnapshotDigests struct {
-	SHA256           string
-	RPMNeutralSHA256 string
+type inputContent struct {
+	SHA256 string
+	RPM    yumrepo.RPMContent
 }
 
-type suffixHashWriter struct {
-	skip    int64
-	written int64
-	target  io.Writer
-}
-
-func (writer *suffixHashWriter) Write(buffer []byte) (int, error) {
-	original := len(buffer)
-	start := int64(0)
-	if writer.written < writer.skip {
-		start = writer.skip - writer.written
-		if start > int64(len(buffer)) {
-			start = int64(len(buffer))
-		}
-	}
-	writer.written += int64(len(buffer))
-	if start < int64(len(buffer)) {
-		if _, err := writer.target.Write(buffer[start:]); err != nil {
-			return 0, err
-		}
-	}
-	return original, nil
-}
-
-// readInputContent performs exactly one full read. The caller owns the whole
-// probe/read/facts identity retry; this helper must never retry on its own.
-func readInputContent(ctx context.Context, file *os.File, created *rootedCreatedRegular, size int64, rpm bool) (packageSnapshotDigests, error) {
-	neutralOffset := int64(0)
-	var err error
+// Existing objects, signed snapshots and new inputs share a single payload pass.
+func readInputContent(ctx context.Context, file *os.File, size int64, rpm bool) (inputContent, error) {
+	var probe *yumrepo.RPMProbe
 	if rpm {
-		neutralOffset, err = yumrepo.RPMSignatureNeutralOffset(ctx, file)
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return inputContent{}, err
+		}
+		var err error
+		probe, err = yumrepo.ProbeRPM(ctx, file)
 		if err != nil {
-			return packageSnapshotDigests{}, err
+			return inputContent{}, err
 		}
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return packageSnapshotDigests{}, err
-	}
-	hasher := sha256.New()
-	writers := []io.Writer{hasher}
+	return streamInputContent(ctx, file, nil, size, probe)
+}
+
+func streamInputContent(ctx context.Context, file *os.File, created *rootedCreatedRegular, size int64, rpm *yumrepo.RPMProbe) (inputContent, error) {
+	var dst io.Writer
 	if created != nil {
-		writers = append(writers, created.file)
+		dst = created.file
 	}
-	neutralHasher := sha256.New()
-	if rpm {
-		writers = append(writers, &suffixHashWriter{skip: neutralOffset, target: neutralHasher})
+	var result inputContent
+	var read int64
+	var err error
+	if rpm != nil {
+		result.RPM, err = rpm.ReadContent(ctx, dst)
+		result.SHA256, read = result.RPM.SHA256, result.RPM.Size
+	} else {
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return inputContent{}, err
+		}
+		hasher := sha256.New()
+		if dst != nil {
+			dst = io.MultiWriter(hasher, dst)
+		} else {
+			dst = hasher
+		}
+		read, err = io.Copy(dst, &managedContextReader{ctx: ctx, reader: file})
+		workmetrics.RecordFullPackageRead(ctx, read)
+		result.SHA256 = hex.EncodeToString(hasher.Sum(nil))
 	}
-	read, err := io.Copy(io.MultiWriter(writers...), &managedContextReader{ctx: ctx, reader: file})
-	if err != nil || read != size {
-		return packageSnapshotDigests{}, errors.Join(fmt.Errorf("managed: package content read %d bytes, expected %d", read, size), err)
+	if err != nil {
+		return inputContent{}, err
 	}
-	workmetrics.RecordFullPackageRead(ctx, read)
-	result := packageSnapshotDigests{SHA256: hex.EncodeToString(hasher.Sum(nil))}
-	if rpm {
-		result.RPMNeutralSHA256 = hex.EncodeToString(neutralHasher.Sum(nil))
+	if read != size {
+		return inputContent{}, fmt.Errorf("managed: package content read %d bytes, expected %d", read, size)
 	}
 	return result, nil
 }
@@ -449,8 +437,8 @@ func verifyIngestReuse(ctx context.Context, source ManagedPackageSource, evidenc
 			proven = slot.err == nil && slot.evidence != nil && slot.evidence.Identity == before && slot.evidence.File.Size == source.Object.Size && slot.evidence.File.SHA256 == source.Object.SHA256
 		}
 		if !proven {
-			digests, err := readInputContent(workmetrics.WithPhase(ctx, "ingest"), opened.file, nil, source.Object.Size, source.Object.Format == "rpm")
-			if err != nil || digests.SHA256 != source.Object.SHA256 || source.Object.Format == "rpm" && digests.RPMNeutralSHA256 != source.Object.PayloadSHA256 {
+			digests, err := readInputContent(workmetrics.WithPhase(ctx, "ingest"), opened.file, source.Object.Size, source.Object.Format == "rpm")
+			if err != nil || digests.SHA256 != source.Object.SHA256 || source.Object.Format == "rpm" && digests.RPM.NeutralSHA256 != source.Object.PayloadSHA256 {
 				return false, errors.Join(fmt.Errorf("%w: backing package content differs from its object", ErrIntegrity), err)
 			}
 		}
@@ -476,60 +464,57 @@ func verifyIngestReuse(ctx context.Context, source ManagedPackageSource, evidenc
 	return false, fmt.Errorf("%w: unstable backing package", ErrIntegrity)
 }
 
-func inspectRPMSnapshot(ctx context.Context, filename, originalBasename string) (state.PackageObject, error) {
+func inspectRPMSnapshot(ctx context.Context, filename, basename string) (result inspectedInput, err error) {
 	opened, err := openRootedRegular(filepath.Dir(filename), filepath.Base(filename))
 	if err != nil {
-		return state.PackageObject{}, err
+		return result, err
 	}
-	object, inspectErr := inspectRPMSnapshotReader(ctx, opened.file, originalBasename)
-	return object, errors.Join(inspectErr, opened.CloseVerified())
-}
-
-func inspectRPMSnapshotReader(ctx context.Context, file *os.File, originalBasename string) (state.PackageObject, error) {
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return state.PackageObject{}, err
-	}
-	info, err := yumrepo.InspectPackageReader(ctx, file, originalBasename)
+	defer func() { err = errors.Join(err, opened.CloseVerified()) }()
+	size := opened.before.Size()
+	content, err := readInputContent(ctx, opened.file, size, true)
 	if err != nil {
-		return state.PackageObject{}, err
+		return result, err
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return state.PackageObject{}, err
-	}
-	payloadSHA, err := yumrepo.RPMSignatureNeutralDigest(ctx, file)
-	if err != nil {
-		return state.PackageObject{}, err
-	}
-	return rpmObjectFromInfo(info, originalBasename, payloadSHA)
+	result.SHA256 = content.SHA256
+	result.Object, result.FactSchema, result.Facts, err = content.packageFacts(basename, nil)
+	return result, err
 }
 
 func matchesPersistedSnapshotReader(ctx context.Context, file *os.File, expected state.PackageObject) (bool, error) {
+	before, err := snapshotRegularDescriptorIdentity(file)
+	if err != nil {
+		return false, err
+	}
+	content, err := readInputContent(ctx, file, expected.Size, expected.Format == "rpm")
+	if err != nil || content.SHA256 != expected.SHA256 {
+		return false, err
+	}
+	var matched bool
 	switch expected.Format {
 	case "rpm":
-		if _, err := file.Seek(0, io.SeekStart); err != nil {
-			return false, err
-		}
-		info, err := yumrepo.InspectPackageReader(ctx, file, expected.Filename)
+		_, info, err := content.RPM.ManagedFacts(expected.Filename)
 		if err != nil {
 			return false, err
 		}
-		if _, err := file.Seek(0, io.SeekStart); err != nil {
-			return false, err
-		}
-		payloadSHA, err := yumrepo.RPMSignatureNeutralDigest(ctx, file)
-		if err != nil {
-			return false, err
-		}
-		return matchesPersistedManagedRPMObject(expected, info, payloadSHA), nil
+		matched = matchesPersistedManagedRPMObject(expected, info, content.RPM.NeutralSHA256)
 	case "deb":
-		facts, err := inspectDEBSnapshotReader(ctx, file, expected.Filename)
+		info, err := aptrepo.InspectPackageReaderKnown(ctx, file, "main", expected.Filename, content.SHA256, expected.Size)
 		if err != nil {
 			return false, err
 		}
-		return sameManagedPackageFacts(expected, facts), nil
+		actual, err := debObjectFromInfo(info, expected.Filename)
+		if err != nil {
+			return false, err
+		}
+		matched = sameManagedPackageFacts(expected, actual)
 	default:
 		return false, fmt.Errorf("unsupported package format %q", expected.Format)
 	}
+	after, err := snapshotRegularDescriptorIdentity(file)
+	if err != nil || !before.sameContentStat(after) {
+		return false, errors.Join(errors.New("managed: package changed during migration"), err)
+	}
+	return matched, nil
 }
 
 func rpmObjectFromInfo(info yumrepo.PackageInfo, originalBasename, payloadSHA string) (state.PackageObject, error) {
@@ -556,17 +541,6 @@ func rpmObjectFromInfo(info yumrepo.PackageInfo, originalBasename, payloadSHA st
 		Release: info.Release, Kind: ClassifyPackageKind("rpm", info.Name), PayloadSHA256: payloadSHA,
 		Warning: warning, Storage: "pending",
 	}, nil
-}
-
-func inspectDEBSnapshotReader(ctx context.Context, file *os.File, originalBasename string) (state.PackageObject, error) {
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return state.PackageObject{}, err
-	}
-	info, err := aptrepo.InspectPackageReaderAs(ctx, file, "main", originalBasename)
-	if err != nil {
-		return state.PackageObject{}, err
-	}
-	return debObjectFromInfo(info, originalBasename)
 }
 
 func debObjectFromInfo(info aptrepo.Package, originalBasename string) (state.PackageObject, error) {

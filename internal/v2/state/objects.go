@@ -611,18 +611,33 @@ const packageObjectSelect = `SELECT sha256, format, coordinate, architecture, ca
        payload_sha256, signature_key, warning, storage, created_revision
 FROM package_objects`
 
-func validatePackageObjectRows(ctx context.Context, q schemaQuerier) error {
-	rows, err := q.QueryContext(ctx, packageObjectSelect+` ORDER BY sha256`)
+// PackageFiles maps portable pool paths to validated package identities.
+// Membership expansion is unnecessary when checking a physical delivery tree.
+type PackageFiles map[string]GenerationFile
+
+func (s *Store) PackageFiles(ctx context.Context) (PackageFiles, error) {
+	return packageFilesOn(ctx, s.db)
+}
+
+func packageFilesOn(ctx context.Context, q schemaQuerier) (PackageFiles, error) {
+	rows, err := q.QueryContext(ctx, packageObjectSelect)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
+	files := make(PackageFiles)
 	for rows.Next() {
-		if _, err := scanPackageObject(rows); err != nil {
-			return err
+		object, err := scanPackageObject(rows)
+		if err != nil {
+			return nil, err
 		}
+		key := strings.ToLower(object.PoolPath)
+		if _, exists := files[key]; exists {
+			return nil, fmt.Errorf("case-insensitive package Pool path collision at %q", object.PoolPath)
+		}
+		files[key] = GenerationFile{Path: object.PoolPath, Phase: "payload", Size: object.Size, SHA256: object.SHA256}
 	}
-	return rows.Err()
+	return files, rows.Err()
 }
 
 func packageObjectTx(ctx context.Context, tx *sql.Tx, digest string) (PackageObject, bool, error) {
@@ -949,8 +964,9 @@ func validSHA256Text(value string) bool {
 	if len(value) != 64 {
 		return false
 	}
-	for _, r := range value {
-		if !strings.ContainsRune("0123456789abcdef", r) {
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
 			return false
 		}
 	}

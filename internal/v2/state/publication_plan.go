@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -19,7 +20,6 @@ type PublicationPlanInput struct {
 	TargetGeneration GenerationID
 	BaseManifest     []GenerationFile
 	TargetManifest   []GenerationFile
-	Changes          []FileChange
 }
 
 type PublicationPlanOperation struct {
@@ -52,9 +52,13 @@ type PublicationPlan struct {
 	PlanSHA256        string                     `json:"plan_sha256"`
 }
 
-// BuildPublicationPlan is target-neutral and side-effect free. It verifies
-// that Changes is the exact canonical delta between two already canonical
-// Generation manifests, then derives target-scoped commit units.
+func (p PublicationPlan) Empty() bool {
+	return len(p.Payload) == 0 && len(p.ImmutableMetadata) == 0 && len(p.StableAliases) == 0 &&
+		len(p.CommitUnits) == 0 && len(p.DeleteCandidates) == 0
+}
+
+// BuildPublicationPlan derives the exact delta and target-scoped commit
+// units from two canonical Generation manifests.
 func BuildPublicationPlan(input PublicationPlanInput) (PublicationPlan, error) {
 	return buildPublicationPlan(input, false)
 }
@@ -73,16 +77,12 @@ func buildPublicationPlan(input PublicationPlanInput, reconcileLegacy bool) (Pub
 	if input.BaseCheckpoint == "" && len(input.BaseManifest) != 0 {
 		return PublicationPlan{}, errors.New("empty base checkpoint requires an empty base manifest")
 	}
-	if !canonicalManifestArray(input.BaseManifest) || !canonicalManifestArray(input.TargetManifest) {
-		return PublicationPlan{}, errors.New("publication plan manifests must be sorted and duplicate-free")
-	}
-	_, manifestSHA, err := ManifestBytes(input.TargetManifest)
-	if err != nil {
+	if err := writeCanonicalManifest(nil, input.BaseManifest, LayoutSinglePayloadV1); err != nil {
 		return PublicationPlan{}, err
 	}
-	expected := DiffManifests(input.BaseManifest, input.TargetManifest)
-	if !canonicalChangeArray(input.Changes) || !equalFileChanges(input.Changes, expected) {
-		return PublicationPlan{}, errors.New("publication Changeset is not the exact canonical Generation delta")
+	manifestSHA, err := canonicalManifestDigest(input.TargetManifest, LayoutSinglePayloadV1)
+	if err != nil {
+		return PublicationPlan{}, err
 	}
 	plan := PublicationPlan{
 		Schema: PublicationPlanSchemaV1, RepositoryID: input.RepositoryID, TargetIdentity: input.TargetIdentity,
@@ -91,14 +91,12 @@ func buildPublicationPlan(input PublicationPlanInput, reconcileLegacy bool) (Pub
 	}
 	pointerChanges := make(map[string][]PublicationPlanOperation)
 	protocols := make(map[string]string)
-	baseByPath := make(map[string]GenerationFile, len(input.BaseManifest))
-	for _, file := range input.BaseManifest {
-		baseByPath[file.Path] = file
-	}
-	for _, change := range input.Changes {
+	for _, change := range diffOrderedManifests(input.BaseManifest, input.TargetManifest) {
 		op := PublicationPlanOperation{Operation: change.Operation, Path: change.Path, Phase: change.Phase, Size: change.Size, SHA256: change.SHA256}
-		if change.Operation == "update" {
-			op.ExpectedOldSHA256 = baseByPath[change.Path].SHA256
+		var prior GenerationFile
+		if change.Operation != "add" {
+			prior, _ = manifestFile(input.BaseManifest, change.Path)
+			op.ExpectedOldSHA256 = prior.SHA256
 		}
 		switch change.Phase {
 		case "payload":
@@ -123,14 +121,10 @@ func buildPublicationPlan(input PublicationPlanInput, reconcileLegacy bool) (Pub
 			protocols[viewID] = protocol
 			pointerChanges[viewID] = append(pointerChanges[viewID], op)
 		case "delete":
-			prior, ok := baseByPath[change.Path]
-			if !ok {
-				return PublicationPlan{}, fmt.Errorf("publication deletion %q lacks base identity", change.Path)
-			}
 			if prior.Phase == "pointer" {
 				return PublicationPlan{}, fmt.Errorf("%w: publication cannot delete live pointer %q", ErrConflict, change.Path)
 			}
-			op.Size, op.SHA256, op.ExpectedOldSHA256 = prior.Size, prior.SHA256, prior.SHA256
+			op.Size, op.SHA256 = prior.Size, prior.SHA256
 			plan.DeleteCandidates = append(plan.DeleteCandidates, op)
 		default:
 			return PublicationPlan{}, fmt.Errorf("unknown publication phase %q", change.Phase)
@@ -141,12 +135,8 @@ func buildPublicationPlan(input PublicationPlanInput, reconcileLegacy bool) (Pub
 		viewIDs = append(viewIDs, viewID)
 	}
 	sort.Strings(viewIDs)
-	targetByPath := make(map[string]GenerationFile, len(input.TargetManifest))
-	for _, file := range input.TargetManifest {
-		targetByPath[file.Path] = file
-	}
 	for _, viewID := range viewIDs {
-		ordered, err := orderPublicationPointers(viewID, protocols[viewID], pointerChanges[viewID], targetByPath)
+		ordered, err := orderPublicationPointers(viewID, protocols[viewID], pointerChanges[viewID], input.TargetManifest)
 		if err != nil {
 			return PublicationPlan{}, err
 		}
@@ -194,7 +184,7 @@ func publicationPointerView(value string) (string, string, bool) {
 	return "", "", false
 }
 
-func orderPublicationPointers(viewID, protocol string, changes []PublicationPlanOperation, target map[string]GenerationFile) ([]PublicationPlanOperation, error) {
+func orderPublicationPointers(viewID, protocol string, changes []PublicationPlanOperation, target []GenerationFile) ([]PublicationPlanOperation, error) {
 	byPath := make(map[string]PublicationPlanOperation, len(changes))
 	for _, change := range changes {
 		if _, duplicate := byPath[change.Path]; duplicate {
@@ -208,8 +198,8 @@ func orderPublicationPointers(viewID, protocol string, changes []PublicationPlan
 		names = []string{"repodata/repomd.xml.asc", "repodata/repomd.xml"}
 	case "apt":
 		names = []string{"Release.gpg", "Release", "InRelease"}
-		_, hasDetached := target[viewID+"/Release.gpg"]
-		_, hasInline := target[viewID+"/InRelease"]
+		_, hasDetached := manifestFile(target, viewID+"/Release.gpg")
+		_, hasInline := manifestFile(target, viewID+"/InRelease")
 		if hasDetached != hasInline {
 			return nil, fmt.Errorf("publication view %q has an incomplete APT signature pair", viewID)
 		}
@@ -226,7 +216,7 @@ func orderPublicationPointers(viewID, protocol string, changes []PublicationPlan
 	ordered := make([]PublicationPlanOperation, 0, len(changes))
 	for _, name := range names {
 		pointerPath := viewID + "/" + name
-		if _, exists := target[pointerPath]; exists {
+		if _, exists := manifestFile(target, pointerPath); exists {
 			operation, changed := byPath[pointerPath]
 			if !changed {
 				return nil, fmt.Errorf("publication view %q changed its commit pointer without changed companion %q", viewID, pointerPath)
@@ -241,19 +231,14 @@ func orderPublicationPointers(viewID, protocol string, changes []PublicationPlan
 	return ordered, nil
 }
 
-func canonicalManifestArray(files []GenerationFile) bool {
-	normalized, _, err := normalizeManifestForLayout(files, LayoutSinglePayloadV1)
-	if err != nil || !sameGenerationFiles(normalized, files) {
-		return false
+func manifestFile(files []GenerationFile, path string) (GenerationFile, bool) {
+	i, ok := slices.BinarySearchFunc(files, path, func(file GenerationFile, path string) int {
+		return strings.Compare(file.Path, path)
+	})
+	if !ok {
+		return GenerationFile{}, false
 	}
-	previous := ""
-	for _, file := range files {
-		if file.Path <= previous || !validPublicationPath(file.Path) || file.Size < 0 || !validSHA256Text(file.SHA256) || file.Phase != "payload" && file.Phase != "metadata" && file.Phase != "pointer" {
-			return false
-		}
-		previous = file.Path
-	}
-	return true
+	return files[i], true
 }
 
 func isAPTStableAlias(value string) bool {
@@ -262,26 +247,4 @@ func isAPTStableAlias(value string) bool {
 	}
 	_, _, pointer := publicationPointerView(value)
 	return !pointer
-}
-
-func canonicalChangeArray(changes []FileChange) bool {
-	expected := append([]FileChange(nil), changes...)
-	sort.Slice(expected, func(i, j int) bool {
-		rank := map[string]int{"payload": 0, "metadata": 1, "pointer": 2, "delete": 3}
-		if rank[expected[i].Phase] != rank[expected[j].Phase] {
-			return rank[expected[i].Phase] < rank[expected[j].Phase]
-		}
-		return expected[i].Path < expected[j].Path
-	})
-	seen := make(map[string]struct{}, len(changes))
-	for index, change := range changes {
-		if change != expected[index] {
-			return false
-		}
-		if _, duplicate := seen[change.Path]; duplicate {
-			return false
-		}
-		seen[change.Path] = struct{}{}
-	}
-	return true
 }

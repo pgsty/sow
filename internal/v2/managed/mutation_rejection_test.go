@@ -137,7 +137,8 @@ func TestLegacyStagedPoolConflictRollsBack(t *testing.T) {
 	}
 	// Recreate a valid old-version staged journal containing two different RPM
 	// versions with the same pool path; new Add now rejects this before staging.
-	object, err := inspectRPMSnapshot(ctx, paths[1], filepath.Base(paths[1]))
+	inspected, err := inspectRPMSnapshot(ctx, paths[1], filepath.Base(paths[1]))
+	object := inspected.Object
 	if err != nil {
 		t.Fatal(err)
 	}
