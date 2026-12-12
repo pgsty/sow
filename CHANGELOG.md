@@ -2,6 +2,29 @@
 
 All notable changes to SOW are recorded here.
 
+## 0.10.0 - 2026-12-12
+
+- Add `sow create --pigsty --trim` for single-repository offline bundles.
+  It removes optional EL9+ `proj-data` RPMs and alternative DEB pinentry
+  providers with their exclusive dependencies. Repeat `--protect` for
+  explicit package requests or `./filename` patterns. SOW plans removals
+  from the original scan and publishes the filtered indexes once.
+- Remove the orphaned `patroni-etcd` 3.0.4 RPM alongside `patroni` 3.0.4
+  in ordinary `--pigsty` mode. Package metadata identifies renamed files.
+- Verify RPM digests while staging and reuse decoded DEB control data.
+  A checksum mismatch now stops `sow prune` before it replaces the index.
+- Allow repeated `--arch` options on `sow dist new`. Reject equivalent DEB
+  versions for one package and architecture before changing Dist membership.
+- Check the generation chain and latest manifest change on ordinary writes.
+  Use `sow check` for a full history audit. Verify published entry points
+  before rebinding a public URL. Local GC protects newly published payloads
+  through cache grace without extending it for unchanged packages.
+
+**Upgrading from 0.9.1.** Replace the binary or install the new package.
+Workspaces remain on schema v13. Upgrade the Pigsty builder before using
+`--trim`. The option deletes files in place, so start with a complete package
+directory when changing which packages to protect.
+
 ## 0.9.1 - 2026-12-09
 
 - Build SOW and its patched RPM parser with Go 1.27.5.
