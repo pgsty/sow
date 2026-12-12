@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -14,12 +13,13 @@ import (
 
 // Trim acts on the accepted packages before signing or rendering. Publication
 // owns all file removal, including withdrawal and replacement of repo_complete.
-func (s *scanResult) trim(dir string, protect []string) error {
-	protected, err := s.trimProtection(dir, protect)
+func (s *scanResult) trim(entries []os.DirEntry, protect []string) error {
+	protected, err := s.trimProtection(entries, protect)
 	if err != nil || protected == nil {
 		return err
 	}
-	var agent, curses, alternative, proj bool
+	var agent, alternative, proj bool
+	curses := map[string]bool{}
 	for i := range s.kept {
 		f := &s.kept[i]
 		switch {
@@ -28,15 +28,15 @@ func (s *scanResult) trim(dir string, protect []string) error {
 		case f.name == "gpg-agent":
 			agent = true
 		case f.name == "pinentry-curses":
-			curses = true
+			curses[f.arch] = true
 		case !alternative:
 			provides, _ := f.deb.ControlValue("Provides")
 			alternative = f.name == "pinentry" || strings.Contains(provides, "pinentry")
 		}
 	}
 	var dropDEB, dropRPM map[string]bool
-	if agent && curses && alternative {
-		dropDEB, err = trimPinentry(s.kept, protected)
+	if agent && len(curses) > 0 && alternative {
+		dropDEB, err = trimPinentry(s.kept, curses, protected)
 		if err != nil {
 			return &Error{Kind: KindRejected, Op: "trim pinentry", Err: err}
 		}
@@ -60,9 +60,10 @@ func (s *scanResult) trim(dir string, protect []string) error {
 	return nil
 }
 
-func (s *scanResult) trimProtection(dir string, protect []string) (func(string) bool, error) {
+func (s *scanResult) trimProtection(entries []os.DirEntry, protect []string) (func(string) bool, error) {
 	keep := make(map[string]bool, len(protect))
 	var globs []string
+	var files map[string]string
 	for _, token := range protect {
 		pattern, file := strings.CutPrefix(token, "./")
 		if !file {
@@ -74,27 +75,39 @@ func (s *scanResult) trimProtection(dir string, protect []string) (func(string) 
 		if _, err := path.Match(pattern, ""); err != nil || pattern == "" || strings.Contains(pattern, "/") {
 			return nil, &Error{Kind: KindUsage, Op: "protect", Path: token, Err: fmt.Errorf("invalid trim pattern")}
 		}
+		glob := strings.ContainsAny(pattern, "*?[")
 		if !file {
-			if strings.ContainsAny(pattern, "*?[") {
+			if glob {
 				globs = append(globs, pattern)
 			} else {
 				keep[pattern] = true
 			}
 			continue
 		}
-		// An explicit URL can be saved under a server-supplied basename.
-		// If we can't identify the download, leave the optional trim off.
-		found := false
-		for i := range s.kept {
-			f := &s.kept[i]
-			if ok, _ := path.Match(pattern, f.base); ok {
-				keep[f.name], found = true, true
+		// URL downloads include plain assets. Resolve them from the original
+		// directory listing, and use package names even for renamed downloads.
+		if files == nil {
+			files = make(map[string]string, len(entries))
+			for _, e := range entries {
+				if e.Type().IsRegular() {
+					files[e.Name()] = ""
+				}
+			}
+			for i := range s.kept {
+				files[s.kept[i].base] = s.kept[i].name
 			}
 		}
-		if !found {
-			if info, err := os.Stat(filepath.Join(dir, pattern)); err == nil && info.Mode().IsRegular() {
-				continue // Plain assets in the bundle are never trimmed.
+		name, found := files[pattern]
+		if glob {
+			for base, pkg := range files {
+				if ok, _ := path.Match(pattern, base); ok {
+					keep[pkg], found = true, true
+				}
 			}
+		} else if found {
+			keep[name] = true
+		}
+		if !found {
 			s.warnings = append(s.warnings, "skipped --trim: no file matches "+token)
 			return nil, nil
 		}
@@ -113,6 +126,10 @@ func (s *scanResult) trimProtection(dir string, protect []string) (func(string) 
 }
 
 var el9OrNewer = regexp.MustCompile("(^|[.])(el|rhel)(9|[1-9][0-9]+)([._+]|$)")
+
+// Extract capability tokens such as proj-data-us and libfoo.so()(64bit)
+// without deciding which branch of a rich RPM dependency DNF will select.
+var rpmCapability = regexp.MustCompile(`[^()\s]+(\([^()\s]*\))*`)
 
 func isProjData(f *packageFact) bool {
 	return (f.name == "proj-data" || strings.HasPrefix(f.name, "proj-data-")) && el9OrNewer.MatchString(f.rpm.Release)
@@ -143,9 +160,16 @@ func trimProjData(facts []packageFact, protected func(string) bool) map[string]b
 		if f.format != formatRPM {
 			continue
 		}
+		grid := isProjData(f)
 		for req := range f.parsedRPM.RequiredNames() {
-			for _, target := range providers[req] {
-				if isProjData(f) {
+			targets := providers[req]
+			if strings.HasPrefix(req, "(") {
+				for _, capability := range rpmCapability.FindAllString(req, -1) {
+					targets = append(targets, providers[capability]...)
+				}
+			}
+			for _, target := range targets {
+				if grid {
 					deps[f.name] = append(deps[f.name], target)
 				} else {
 					keep[target] = true
@@ -171,15 +195,17 @@ func relations(f *packageFact, field string) ([]dependency.Relation, error) {
 	return d.Relations, nil
 }
 
-// Follow every hard dependency alternative except gpg-agent's specific
-// pinentry choice. Union versions and architectures by name so that every
-// consumer and every virtual provider gets a vote to keep the package.
-func trimPinentry(facts []packageFact, protected func(string) bool) (map[string]bool, error) {
+// Follow all hard dependency alternatives except gpg-agent's pinentry choice.
+// Only collapse packages by name when every agent can use the curses provider.
+func trimPinentry(facts []packageFact, curses map[string]bool, protected func(string) bool) (map[string]bool, error) {
 	providers := map[string][]string{}
 	for i := range facts {
 		f := &facts[i]
 		if f.format != formatDEB {
 			continue
+		}
+		if f.name == "gpg-agent" && !curses[f.arch] && !curses["all"] {
+			return nil, nil
 		}
 		providers[f.name] = append(providers[f.name], f.name)
 		provides, err := relations(f, "Provides")

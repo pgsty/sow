@@ -83,6 +83,7 @@ func TestTrimProtect(t *testing.T) {
 		{"virtual", "pinentry-curses | pinentry", "pinentry", nil},
 		{"glob", "pinentry-curses | pinentry", "pinentry-q*", nil},
 		{"filename", "pinentry-curses | pinentry", "./renamed*.deb", nil},
+		{"plain-asset", "pinentry-curses | pinentry", "./foo-*.txt", []string{"helper.deb", "renamed.deb"}},
 		{"unknown-url", "pinentry-curses | pinentry", "./unknown.deb", nil},
 		{"other-group", "pinentry-curses | pinentry | other", "other", nil},
 		{"versioned-curses", "pinentry-curses (>= 2) | pinentry", "other", nil},
@@ -92,6 +93,9 @@ func TestTrimProtect(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "foo-x86_64.txt"), nil, 0644); err != nil {
+				t.Fatal(err)
+			}
 			writeDEBFixture(t, dir, "agent.deb", debControl("gpg-agent", "1", "amd64")+"Depends: "+tc.dep+"\n", "")
 			writeDEBFixture(t, dir, "curses.deb", debControl("pinentry-curses", "1", "amd64")+"Provides: pinentry\n", "")
 			writeDEBFixture(t, dir, "renamed.deb", debControl("pinentry-qt", "1", "amd64")+"Provides: pinentry\nDepends: helper\n", "")
@@ -113,10 +117,34 @@ func TestTrimKeepsRequiredPinentryProvider(t *testing.T) {
 	if got, err := Create(context.Background(), opts); err != nil || got.DEB != 2 {
 		t.Fatalf("no curses provider: %+v err=%v", got, err)
 	}
+	writeDEBFixture(t, dir, "foreign.deb", debControl("pinentry-curses", "1", "arm64")+"Provides: pinentry\n", "")
+	if got, err := Create(context.Background(), opts); err != nil || got.DEB != 3 {
+		t.Errorf("curses only for another architecture: %+v err=%v", got, err)
+	}
+}
+
+func TestTrimRespectsControlFieldCase(t *testing.T) {
+	dir := t.TempDir()
+	writeDEBFixture(t, dir, "agent.deb", debControl("gpg-agent", "1", "amd64")+"Depends: pinentry-curses | pinentry\n", "")
 	writeDEBFixture(t, dir, "curses.deb", debControl("pinentry-curses", "1", "amd64")+"Provides: pinentry\n", "")
-	writeDEBFixture(t, dir, "client.deb", debControl("client", "1", "amd64")+"Pre-Depends: pinentry-qt\n", "")
+	writeDEBFixture(t, dir, "qt.deb", debControl("pinentry-qt", "1", "amd64")+"Provides: pinentry\n", "")
+	writeDEBFixture(t, dir, "client.deb", debControl("client", "1", "amd64")+"Pre-depends: pinentry-qt\n", "")
+	opts := Options{Dir: dir, Pigsty: true, Trim: true}
 	if got, err := Create(context.Background(), opts); err != nil || got.DEB != 4 {
 		t.Fatalf("another consumer needs qt: %+v err=%v", got, err)
+	}
+}
+
+func TestTrimProjDataRichDependency(t *testing.T) {
+	dir := t.TempDir()
+	writeRPMFixture(t, filepath.Join(dir, "grid.rpm"), rpmFixture{Name: "proj-data-us", Version: "1", Release: "1.el9", Arch: "noarch"})
+	writeRPMFixture(t, filepath.Join(dir, "gis.rpm"), rpmFixture{
+		Name: "gis", Version: "1", Release: "1.el9", Arch: "noarch",
+		ExtraTags: []rpmTag{rpmStringTag(1049, "(proj-data-us or other-grid)"), rpmIntTag(1048, 0), rpmStringTag(1050, "")},
+	})
+	got, err := Create(context.Background(), Options{Dir: dir, Pigsty: true, Trim: true})
+	if err != nil || got.RPM != 2 {
+		t.Fatalf("rich dependency: %+v err=%v", got, err)
 	}
 }
 

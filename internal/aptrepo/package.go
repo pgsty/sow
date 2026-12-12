@@ -71,11 +71,18 @@ func InspectPackage(ctx context.Context, filePath, component string) (Package, e
 	return InspectPackageAs(ctx, filePath, component, filepath.Base(filePath))
 }
 
-// ControlValue returns one parsed binary control field without exposing the
-// mutable paragraph used to produce Packages.
+// ControlValue matches Debian field names case-insensitively while retaining
+// their original spelling in Packages.
 func (p Package) ControlValue(name string) (string, bool) {
-	v, ok := p.paragraph.Values[name]
-	return v, ok
+	if v, ok := p.paragraph.Values[name]; ok {
+		return v, true
+	}
+	for key, v := range p.paragraph.Values {
+		if strings.EqualFold(name, key) {
+			return v, true
+		}
+	}
+	return "", false
 }
 
 // InspectFlatPackage performs the single full-file hash used by Plain create.

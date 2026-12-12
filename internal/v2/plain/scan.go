@@ -65,11 +65,8 @@ type packageCandidate struct {
 	info   os.FileInfo
 }
 
-func listPackageCandidates(dir string, rpmOnly bool) ([]packageCandidate, []SkippedPackage, []string, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, nil, nil, &Error{Kind: KindRuntime, Op: "scan", Path: dir, Err: err}
-	}
+// os.ReadDir already orders entries by basename. Each subset preserves that order.
+func packageCandidates(dir string, entries []os.DirEntry, rpmOnly bool) ([]packageCandidate, []SkippedPackage, []string) {
 	var candidates []packageCandidate
 	var skipped []SkippedPackage
 	var otherDEBs []string
@@ -105,18 +102,16 @@ func listPackageCandidates(dir string, rpmOnly bool) ([]packageCandidate, []Skip
 		}
 		candidates = append(candidates, packageCandidate{base: base, path: fullPath, format: format, info: info})
 	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].base < candidates[j].base })
-	sort.Slice(skipped, func(i, j int) bool { return skipped[i].Path < skipped[j].Path })
-	sort.Strings(otherDEBs)
-	return candidates, skipped, otherDEBs, nil
+	return candidates, skipped, otherDEBs
 }
 
 func scanPackages(ctx context.Context, dir string, opts Options, rpmOnly bool) (scanResult, error) {
 	pigsty, strict := opts.Pigsty, opts.Strict
-	candidates, brokenLinks, otherDEBs, err := listPackageCandidates(dir, rpmOnly)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return scanResult{}, err
+		return scanResult{}, &Error{Kind: KindRuntime, Op: "scan", Path: dir, Err: err}
 	}
+	candidates, brokenLinks, otherDEBs := packageCandidates(dir, entries, rpmOnly)
 	var warnings []string
 	var skipped []SkippedPackage
 	for _, item := range brokenLinks {
@@ -246,7 +241,7 @@ func scanPackages(ctx context.Context, dir string, opts Options, rpmOnly bool) (
 		result.kept = append(result.kept, fact)
 	}
 	if opts.Trim {
-		if err := result.trim(dir, opts.Protect); err != nil {
+		if err := result.trim(entries, opts.Protect); err != nil {
 			return scanResult{}, err
 		}
 	}
@@ -296,10 +291,11 @@ func (s scanResult) preserveFormat(format packageFormat) bool {
 }
 
 func validatePackageStats(root string, scan scanResult, rpmOnly bool) error {
-	candidates, _, _, err := listPackageCandidates(root, rpmOnly)
+	entries, err := os.ReadDir(root)
 	if err != nil {
-		return err
+		return &Error{Kind: KindRuntime, Op: "scan", Path: root, Err: err}
 	}
+	candidates, _, _ := packageCandidates(root, entries, rpmOnly)
 	expected := make(map[string]os.FileInfo, len(scan.all)+len(scan.skipped))
 	for _, skipped := range scan.skipped {
 		expected[skipped.Path] = nil
