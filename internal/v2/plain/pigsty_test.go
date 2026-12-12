@@ -21,7 +21,10 @@ func TestPigstyCleanupRules(t *testing.T) {
 		{"rpm-i386-is-retained", packageFact{format: formatRPM, name: "legacy", version: "1", arch: "i386"}, false},
 		{"rpm-patroni-exact", packageFact{format: formatRPM, name: "patroni", version: "3.0.4", arch: "x86_64"}, true},
 		{"rpm-patroni-suffix", packageFact{format: formatRPM, name: "patroni", version: "3.0.4+foo", arch: "x86_64"}, false},
+		{"rpm-patroni-etcd-other-version", packageFact{format: formatRPM, name: "patroni-etcd", version: "3.0.3", arch: "x86_64"}, false},
+		{"rpm-patroni-other-name", packageFact{format: formatRPM, name: "patroni-exporter", version: "3.0.4", arch: "noarch"}, false},
 		{"deb-i386", packageFact{format: formatDEB, name: "legacy", version: "1.0-1", arch: "i386"}, true},
+		{"deb-patroni-etcd", packageFact{format: formatDEB, name: "patroni-etcd", version: "3.0.4-1", arch: "all"}, false},
 		{"deb-patroni-exact", packageFact{format: formatDEB, name: "patroni", version: "1:3.0.4-7", arch: "amd64"}, true},
 		{"deb-patroni-suffix", packageFact{format: formatDEB, name: "patroni", version: "1:3.0.4+foo-7", arch: "amd64"}, false},
 	}
@@ -31,6 +34,33 @@ func TestPigstyCleanupRules(t *testing.T) {
 				t.Fatalf("shouldRemove(%+v)=%t want %t", tt.fact, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestCreatePigstyRemovesOrphanedPatroniEtcdRPM(t *testing.T) {
+	dir := t.TempDir()
+	const legacy = "renamed.rpm"
+	const current = "patroni-etcd-4.1.5.noarch.rpm"
+	writeRPMFixture(t, filepath.Join(dir, legacy), rpmFixture{Name: "patroni-etcd", Version: "3.0.4", Release: "1PGDG.rhel9", Arch: "x86_64"})
+	writeRPMFixture(t, filepath.Join(dir, current), rpmFixture{Name: "patroni-etcd", Version: "4.1.5", Release: "9PGDG.rhel9.9", Arch: "noarch"})
+	ctx := context.Background()
+	if got, err := Create(ctx, Options{Dir: dir}); err != nil || got.RPM != 2 {
+		t.Fatalf("ordinary create: %+v err=%v", got, err)
+	}
+	got, err := Create(ctx, Options{Dir: dir, Pigsty: true})
+	if err != nil || got.RPM != 1 || strings.Join(got.Removed, ",") != legacy {
+		t.Fatalf("Pigsty cleanup: %+v err=%v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, legacy)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old subpackage still present: %v", err)
+	}
+	primary := string(readPrimaryXML(t, filepath.Join(dir, "repodata")))
+	if strings.Contains(primary, legacy) || !strings.Contains(primary, current) {
+		t.Fatal("current index does not match the surviving RPM")
+	}
+	want := fileSHA(filepath.Join(dir, current)) + "  " + current + "\n"
+	if marker := string(mustRead(t, filepath.Join(dir, "repo_complete"))); marker != want {
+		t.Fatalf("marker=%q want=%q", marker, want)
 	}
 }
 

@@ -383,7 +383,8 @@ func isSourceRPMArch(arch string) bool {
 func shouldRemove(fact packageFact) bool {
 	switch fact.format {
 	case formatRPM:
-		return fact.name == "patroni" && fact.version == "3.0.4"
+		// The EL9 patroni-etcd RPM requires the exact matching patroni build.
+		return fact.version == "3.0.4" && (fact.name == "patroni" || fact.name == "patroni-etcd")
 	case formatDEB:
 		if fact.arch == "i386" {
 			return true

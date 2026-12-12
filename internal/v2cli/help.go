@@ -119,7 +119,8 @@ Options:
   -j, --jobs N          Workers for the single content pass; defaults to CPU count
       --metadata-timestamp SECONDS
                          RPM data timestamps; nonnegative Unix seconds, default 0
-      --pigsty          Enable Pigsty cleanup and the repo_complete gate
+      --pigsty          Write repo_complete and remove i386 DEBs, patroni 3.0.4
+                        (RPM/DEB) and patroni-etcd 3.0.4 (RPM only)
       --strict          Fail non-zero on corrupt, source, or conflicting packages instead of skipping with a warning
   -S, --sign-with KEY   Sign unsigned RPMs with a 16/40/64-hex GPG key ID
       --overwrite       Re-sign every RPM; requires --sign-with

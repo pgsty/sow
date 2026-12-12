@@ -63,9 +63,15 @@ sow create ./packages --sign-with <KEYID>   # also sign currently unsigned RPMs 
 ```
 
 That directory is now a repository. RPMs become a normal YUM/DNF repository, DEBs become a
-flat APT repository, and a mixed directory gets both. Serve it with any static web server;
-`--pigsty` enables the Pigsty layout conventions, and `sow help create` documents the
-complete option contract. Continue with the [Quick Start](https://sow.pgsty.com/docs/start/quickstart/).
+flat APT repository, and a mixed directory gets both. Serve it with any static web server.
+Run `sow help create` for all options or continue with the
+[Quick Start](https://sow.pgsty.com/docs/start/quickstart/).
+
+`sow create --pigsty` removes i386 DEBs, `patroni` 3.0.4 RPMs and DEBs, and
+`patroni-etcd` 3.0.4 RPMs. The EL9 subpackage requires the matching main package.
+SOW checks exact package names and upstream versions from package metadata
+and writes SHA-256 checksums for retained packages to `repo_complete`.
+When this marker exists, use `--pigsty` again to rebuild the repository.
 
 For a password-protected signing key, SOW 0.7.0 and later accept
 `--passfile /run/secrets/gpg-password`. You can also set `SOW_GPG_PASSFILE`
@@ -113,7 +119,7 @@ do not prevent rebuilding, but their old reader closure cannot be restored. Syml
 SOW-owned metadata paths are rejected, and `create` refuses to run inside a managed `.sow`
 workspace or over an interrupted `.sow-prune-repo-complete` marker without `--pigsty`.
 Rebuilding with only DEB inputs, or an empty `--pigsty` result, removes SOW RPM metadata
-and the retention list. Package removal rules, including `--pigsty`, are unchanged.
+and the retention list.
 
 To remove old versions from a flat RPM repository, use `sow prune`:
 
