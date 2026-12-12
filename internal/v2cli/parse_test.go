@@ -64,6 +64,8 @@ func TestParseLocalMatrixAndCardinality(t *testing.T) {
 		}
 	}
 	invalid := [][]string{
+		{"create", "--trim"}, {"create", "--pigsty", "--protect", "pkg"},
+		{"create", "--pigsty", "--trim", "--protect", "--json"}, {"prune", "dir", "--trim"},
 		{"create", "a", "b"}, {"create", "-j", "0"}, {"create", "--all"}, {"create", "-S", "B9BD8B20"},
 		{"create", "--overwrite"}, {"create", "--sign-with", "short"}, {"create", "--sign-with", "0x0XE7935D8DB9BD8B20"}, {"create", "-S", "0X0xE7935D8DB9BD8B20"},
 		{"repo", "new"}, {"repo", "new", "one", "two"}, {"repo", "ls", "--force"},

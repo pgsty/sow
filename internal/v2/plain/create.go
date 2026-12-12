@@ -66,7 +66,7 @@ func Create(ctx context.Context, opts Options) (result Result, resultErr error) 
 		}
 	}
 
-	scan, err := scanPackages(ctx, root, opts.Jobs, opts.Pigsty, opts.Strict, false)
+	scan, err := scanPackages(ctx, root, opts, false)
 	if err != nil {
 		return Result{}, err
 	}

@@ -166,6 +166,8 @@ internal/v2/plain/retention_test.go
 internal/v2/plain/scan.go
 internal/v2/plain/sign.go
 internal/v2/plain/timestamp_test.go
+internal/v2/plain/trim.go
+internal/v2/plain/trim_test.go
 internal/v2/plain/types.go
 internal/v2/signing/command.go
 internal/v2/signing/command_test.go

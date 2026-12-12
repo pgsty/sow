@@ -105,6 +105,8 @@ type Options struct {
 	Dir       string
 	Jobs      int
 	Pigsty    bool
+	Trim      bool
+	Protect   []string
 	Strict    bool
 	SignWith  string
 	PassFile  string
@@ -158,6 +160,12 @@ func normalizeOptions(ctx context.Context, opts Options) (Options, error) {
 	}
 	if opts.Jobs < 1 {
 		return Options{}, &Error{Kind: KindUsage, Op: "create", Err: errors.New("jobs must be at least 1")}
+	}
+	if opts.Trim && !opts.Pigsty {
+		return Options{}, &Error{Kind: KindUsage, Op: "create", Err: errors.New("--trim requires --pigsty")}
+	}
+	if len(opts.Protect) > 0 && !opts.Trim {
+		return Options{}, &Error{Kind: KindUsage, Op: "create", Err: errors.New("--protect requires --trim")}
 	}
 	if opts.MetadataTimestamp < 0 || opts.MetadataTimestamp > yumrepo.MaxMetadataTimestamp {
 		return Options{}, &Error{Kind: KindUsage, Op: "create", Err: fmt.Errorf("metadata timestamp must be Unix seconds in 0..%d", yumrepo.MaxMetadataTimestamp)}

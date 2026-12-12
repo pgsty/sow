@@ -111,7 +111,8 @@ func listPackageCandidates(dir string, rpmOnly bool) ([]packageCandidate, []Skip
 	return candidates, skipped, otherDEBs, nil
 }
 
-func scanPackages(ctx context.Context, dir string, jobs int, pigsty, strict, rpmOnly bool) (scanResult, error) {
+func scanPackages(ctx context.Context, dir string, opts Options, rpmOnly bool) (scanResult, error) {
+	pigsty, strict := opts.Pigsty, opts.Strict
 	candidates, brokenLinks, otherDEBs, err := listPackageCandidates(dir, rpmOnly)
 	if err != nil {
 		return scanResult{}, err
@@ -146,7 +147,7 @@ func scanPackages(ctx context.Context, dir string, jobs int, pigsty, strict, rpm
 	defer cancel()
 	work := make(chan int)
 	results := make(chan parsed, len(candidates))
-	workers := jobs
+	workers := opts.Jobs
 	if workers > len(candidates) {
 		workers = len(candidates)
 	}
@@ -243,6 +244,11 @@ func scanPackages(ctx context.Context, dir string, jobs int, pigsty, strict, rpm
 			}
 		}
 		result.kept = append(result.kept, fact)
+	}
+	if opts.Trim {
+		if err := result.trim(dir, opts.Protect); err != nil {
+			return scanResult{}, err
+		}
 	}
 	indexed := make(map[string]struct{}, len(result.kept))
 	for _, fact := range result.kept {

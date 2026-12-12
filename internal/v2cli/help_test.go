@@ -89,7 +89,7 @@ func TestLeafHelpMatchesClosedOptionMatrix(t *testing.T) {
 		want  []string
 		deny  []string
 	}{
-		{topic: "create", want: []string{"--jobs", "--pigsty", "--sign-with", "--overwrite", "--timeout", "--no-wait", "--json"}, deny: []string{"--workdir", "--repo", "--dist", "--force", "--all", "--format"}},
+		{topic: "create", want: []string{"--jobs", "--pigsty", "--trim", "--protect", "--sign-with", "--overwrite", "--timeout", "--no-wait", "--json"}, deny: []string{"--workdir", "--repo", "--dist", "--force", "--all", "--format"}},
 		{topic: "prune", want: []string{"--dry-run", "--protect", "--jobs", "--timeout", "--no-wait", "--json"}, deny: []string{"--workdir", "--repo ", "--dist", "--keep", "--apply", "--pigsty", "--sign-with"}},
 		{topic: "init", want: []string{"--json"}, deny: []string{"--workdir", "--timeout", "--no-wait", "--repo", "--dist"}},
 		{topic: "config check", want: []string{"--workdir", "--json"}, deny: []string{"--repo", "--dist", "--timeout", "--no-wait", "--all"}},

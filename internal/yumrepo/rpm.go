@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"path"
 	"path/filepath"
@@ -322,6 +323,36 @@ func (p *FlatPackage) VerifiedStat() (unix.Stat_t, bool) {
 		return unix.Stat_t{}, false
 	}
 	return *p.metadata.verifiedStat, true
+}
+
+// RequiredNames yields hard dependencies from the same projection used for rpm-md.
+func (p *FlatPackage) RequiredNames() iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for _, dep := range p.metadata.Requires {
+			if !yield(dep.Name) {
+				return
+			}
+		}
+	}
+}
+
+// ProvidedNames yields the RPM name, explicit capabilities and file paths.
+func (p *FlatPackage) ProvidedNames() iter.Seq[string] {
+	return func(yield func(string) bool) {
+		if !yield(p.metadata.Name) {
+			return
+		}
+		for _, dep := range p.metadata.Provides {
+			if dep.Name != p.metadata.Name && !yield(dep.Name) {
+				return
+			}
+		}
+		for _, file := range p.metadata.Files {
+			if !yield(file.Name) {
+				return
+			}
+		}
+	}
 }
 
 func packageMetadataFromParsedRPM(pkg *crpm.Package, in PackageInput, basename, checksum string, packageSize, fileTime int64, allowManagedBasename bool) (*packageMetadata, error) {

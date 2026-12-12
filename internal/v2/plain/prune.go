@@ -120,11 +120,11 @@ func Prune(ctx context.Context, opts PruneOptions) (result PruneResult, resultEr
 	}
 	// Pigsty only controls marker rendering/publication here. Prune never
 	// applies create --pigsty's Patroni or architecture exclusion rules.
-	base.Pigsty = marker || pendingMarker
-	scan, err := scanPackages(ctx, root, base.Jobs, false, opts.Strict, true)
+	scan, err := scanPackages(ctx, root, base, true)
 	if err != nil {
 		return result, err
 	}
+	base.Pigsty = marker || pendingMarker
 	scan.warnings = append(extraWarnings, scan.warnings...)
 	scan, candidates, err := selectPrunePackages(scan, opts.Protect, opts.Strict)
 	if err != nil {

@@ -113,7 +113,7 @@ Commands:
 Use "sow help COMMAND" for command help.
 `,
 	"create": `Usage:
-  sow create [DIR] [-j N] [--metadata-timestamp SECONDS] [--pigsty] [--strict] [-S KEY [--overwrite] [--passfile PATH]] [-T DUR | -N] [--json]
+  sow create [DIR] [-j N] [--metadata-timestamp SECONDS] [--pigsty [--trim [--protect PATTERN]...]] [--strict] [-S KEY [--overwrite] [--passfile PATH]] [-T DUR | -N] [--json]
 
 Options:
   -j, --jobs N          Workers for the single content pass; defaults to CPU count
@@ -121,6 +121,10 @@ Options:
                          RPM data timestamps; nonnegative Unix seconds, default 0
       --pigsty          Write repo_complete and remove i386 DEBs, patroni 3.0.4
                         (RPM/DEB) and patroni-etcd 3.0.4 (RPM only)
+      --trim            With --pigsty, delete optional EL9+ proj-data RPMs and
+                        alternative DEB pinentry providers and exclusive dependencies
+      --protect PATTERN Keep a package name, DEB virtual name or ./filename
+                        from --trim (repeatable, accepts globs)
       --strict          Fail non-zero on corrupt, source, or conflicting packages instead of skipping with a warning
   -S, --sign-with KEY   Sign unsigned RPMs with a 16/40/64-hex GPG key ID
       --overwrite       Re-sign every RPM; requires --sign-with

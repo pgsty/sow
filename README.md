@@ -73,6 +73,28 @@ SOW checks exact package names and upstream versions from package metadata
 and writes SHA-256 checksums for retained packages to `repo_complete`.
 When this marker exists, use `--pigsty` again to rebuild the repository.
 
+For a **single offline bundle**, `--trim` also deletes optional packages in
+place. Use it on the packaging directory, with the same explicit package
+requests used for the download.
+
+```bash
+sow create --pigsty --trim ./packages
+sow create --pigsty --trim --protect pinentry-qt --protect 'proj-data-*' ./packages
+```
+
+- On RPMs with an EL9 or newer release tag, trim targets `proj-data` and
+  `proj-data-*`. It keeps required data packages. DEB `proj-data` stays.
+- When `gpg-agent` depends on `pinentry-curses | pinentry` and the curses
+  package is available, trim removes alternative DEB providers and their
+  exclusive dependencies. Shared and version-locked dependencies stay.
+- Repeat `--protect` for package names, DEB virtual names or `./filename`
+  patterns. Quote globs to avoid shell expansion. An unmatched filename
+  disables optional trimming. Protection applies only to the extra trim rules.
+
+SOW plans removals from the scan in memory, publishes the filtered indexes,
+removes the selected packages, then writes `repo_complete`. Omit `--trim`
+when other repositories depend on packages in this directory.
+
 For a password-protected signing key, SOW 0.7.0 and later accept
 `--passfile /run/secrets/gpg-password`. You can also set `SOW_GPG_PASSFILE`
 to that path or configure `passfile` next to a managed signing

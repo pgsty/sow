@@ -42,6 +42,7 @@ type Invocation struct {
 	Version       bool
 	Jobs          int
 	Pigsty        bool
+	Trim          bool
 	SignWith      string
 	Overwrite     bool
 	All           bool
@@ -247,6 +248,12 @@ func Parse(args []string) (Invocation, error) {
 	if key == "create" && global.passfileSet && inv.SignWith == "" {
 		return Invocation{}, usageError("--passfile requires --sign-with for create")
 	}
+	if inv.Trim && !inv.Pigsty {
+		return Invocation{}, usageError("--trim requires --pigsty")
+	}
+	if key == "create" && len(inv.Protect) > 0 && !inv.Trim {
+		return Invocation{}, usageError("--protect requires --trim for create")
+	}
 	if inv.Overwrite && inv.SignWith == "" {
 		return Invocation{}, usageError("--overwrite requires --sign-with")
 	}
@@ -408,14 +415,17 @@ func parseLocal(args []string, spec commandSpec, inv *Invocation) ([]string, err
 			}
 			inv.Strict = val
 		case "--protect":
-			if !spec.prune {
+			if !spec.prune && !spec.pigsty {
 				return nil, usageError("option --protect is not allowed")
 			}
 			value, next, err := optionValue(args, i, name, inline, hasInline)
 			if err != nil {
 				return nil, err
 			}
-			if value == "" || (!hasInline && strings.HasPrefix(value, "-")) || strings.ContainsAny(value, "/*?[]\\\x00\r\n\t ") {
+			if value == "" || (!hasInline && strings.HasPrefix(value, "-")) {
+				return nil, usageError("--protect requires a package name")
+			}
+			if spec.prune && strings.ContainsAny(value, "/*?[]\\\x00\r\n\t ") {
 				return nil, usageError("--protect requires an exact RPM package name")
 			}
 			i = next
@@ -448,15 +458,19 @@ func parseLocal(args []string, spec commandSpec, inv *Invocation) ([]string, err
 				return nil, usageError("--metadata-timestamp must be Unix seconds in 0..%d", yumrepo.MaxMetadataTimestamp)
 			}
 			inv.MetadataTimestamp = int64(n)
-		case "--pigsty":
+		case "--pigsty", "--trim":
 			if !spec.pigsty {
-				return nil, usageError("option --pigsty is not allowed")
+				return nil, usageError("option %s is not allowed", name)
 			}
 			val, err := parseBoolFlag(name, inline, hasInline)
 			if err != nil {
 				return nil, err
 			}
-			inv.Pigsty = val
+			if name == "--trim" {
+				inv.Trim = val
+			} else {
+				inv.Pigsty = val
+			}
 		case "-S", "--sign-with":
 			if !spec.signWith {
 				return nil, usageError("option %s is not allowed", name)
